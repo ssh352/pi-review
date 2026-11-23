@@ -1,0 +1,36 @@
+{
+  "name": "@ssh352/pi-review",
+  "version": "0.1.0",
+  "description": "Code review and behavior-preserving cleanup commands for the Pi coding agent.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "code-review"
+  ],
+  "files": [
+    "index.js",
+    "src",
+    "prompts"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.js"
+    ],
+    "prompts": [
+      "./prompts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
