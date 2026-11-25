@@ -2,15 +2,20 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+// The five local levels upstream accepts (`fe`); "ultra" is its cloud review.
+const LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
 export function parseReview(raw) {
-  const words = raw.trim().split(/\s+/).filter(Boolean);
+  const words = raw.trim().replace(/(^|\s)--max-findings\s*=\s*/g, "$1--max-findings=")
+    .match(/@"[^"]*"|"[^"]*"|'[^']*'|\S+/g) ?? [];
   let effort;
-  if (["high", "max"].includes(words[0])) effort = words.shift();
-  else if (["low", "medium", "xhigh", "ultra"].includes(words[0])) {
-    throw new Error("Choose high or max review effort.");
-  }
+  const ultra = words[0]?.toLowerCase() === "ultra";
+  if (ultra) words.shift();
   const target = [];
+  const notices = [];
+  if (ultra) notices.push("Cloud review is unavailable in Pi. Running a local max-effort review.");
   let limit;
+  let invalidLimit = false;
   let fix = false;
   let comment = false;
   let literal = false;
@@ -20,22 +25,43 @@ export function parseReview(raw) {
     else if (word === "--") literal = true;
     else if (word === "--fix") fix = true;
     else if (word === "--comment") comment = true;
+    else if (word === "--post" || word === "--no-post") {
+      if (word === "--post") notices.push("--post applies to cloud review. This local review posts only with --comment.");
+    }
     else if (word === "--max-findings" || word.startsWith("--max-findings=")) {
-      const value = word.includes("=") ? word.slice(word.indexOf("=") + 1) : words[++i];
+      const next = words[i + 1];
+      const value = (word.includes("=") ? word.slice(word.indexOf("=") + 1) : next && !next.startsWith("--") ? words[++i] : "").toLowerCase();
+      invalidLimit = false;
       if (value === "all" || value === "default") limit = value;
-      else if (/^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))) limit = Number(value);
-      else throw new Error("--max-findings takes a positive integer, all, or default.");
-    } else if (word.startsWith("--")) throw new Error("Unknown review option: " + word);
+      else if (/^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0) limit = Number(value);
+      else {
+        limit = undefined;
+        invalidLimit = true;
+      }
+    } else if (!ultra && !effort && !target.length && (LEVELS.includes(word.toLowerCase()) || word.toLowerCase() === "med")) {
+      effort = word.toLowerCase() === "med" ? "medium" : word.toLowerCase();
+    }
     else target.push(word);
   }
-  return { effort, limit, fix, comment, target: unquote(target.join(" ")) };
+  if (invalidLimit) notices.push("Ignoring invalid --max-findings. Use a positive integer, all, or default.");
+  if (!literal && target.length) {
+    // Upstream tests the raw token before stripping its decoration, so `/review
+    // \`max\`` stays silent instead of warning about an unrecognized effort.
+    const first = target[0];
+    target[0] = first.replaceAll("`", "").replace(/^#(?=\d+$)/, "");
+    if (!effort && !ultra && /^(low|med|hig|xhi|max)[a-z]*$/i.test(first)) {
+      notices.push("Unrecognized effort " + first + ". Using the session or saved review effort.");
+    }
+  }
+  return { effort, limit, fix, comment, target: unquote(target.join(" ")), ultra, notices };
 }
 
 export function unquote(value) {
-  return value.trim().replace(/^"([\s\S]*)"$|^'([\s\S]*)'$/, (_, a, b) => a ?? b);
+  return value.trim().replace(/^"([^"]*)"$|^'([^']*)'$/, (_, a, b) => a ?? b);
 }
 
-async function setting(dir, key, update) {
+async function setting(dir, key, update, persist) {
+  if (update !== undefined && !persist) return update === "default" ? undefined : update;
   const path = join(dir, key);
   if (update === "default") {
     await rm(path, { force: true });
@@ -59,13 +85,17 @@ async function setting(dir, key, update) {
   }
 }
 
-export async function reviewSettings(dir, parsed) {
+export async function reviewSettings(dir, parsed, sessionEffort, { persist = true } = {}) {
   const [savedEffort, savedLimit] = await Promise.all([
-    setting(dir, "effort", parsed.effort),
-    setting(dir, "limit", parsed.limit),
+    setting(dir, "effort", parsed.effort, persist),
+    setting(dir, "limit", parsed.limit, persist),
   ]);
-  const effort = savedEffort === "max" ? "max" : "high";
+  const fallback = LEVELS.includes(sessionEffort) ? sessionEffort : "medium";
+  const effort = parsed.ultra ? "max" : LEVELS.includes(savedEffort) ? savedEffort : fallback;
+  // With no saved limit, the tool uses the recipe's default for this effort.
   const limit = savedLimit === "all" || (Number.isSafeInteger(savedLimit) && savedLimit > 0)
-    ? savedLimit : effort === "max" ? 15 : 10;
-  return { ...parsed, effort, limit };
+    ? savedLimit : undefined;
+  const notices = [...parsed.notices];
+  if (!parsed.effort && !parsed.ultra && LEVELS.includes(savedEffort)) notices.push("Reusing " + effort + " review effort. Type a level to change it.");
+  return { ...parsed, effort, limit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
 }

@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { DIFF_PAGE_SIZE, diffPage, finderBudget, reviewDiff, reviewHost, reviewTarget } from "../src/diff.js";
+import { childEvidence } from "../src/review-evidence.js";
+
+const exec = promisify(execFile);
+
+test("fresh reviewers receive the captured attachments and staged scope", async () => {
+  const large = "captured attachment\n".repeat(2500);
+  const scope = { target: "notes", staged: true, patch: "+staged-only", attachments: [
+    { type: "text", text: large }, { type: "image", mimeType: "image/png", data: Buffer.from([137, 80, 78, 71]).toString("base64") },
+  ] };
+  const evidence = await childEvidence(scope, true);
+  const paths = [...evidence.text.matchAll(/("[^"\n]+")/g)].map(match => JSON.parse(match[1]));
+  try {
+    assert.match(evidence.text, /captured Git index/);
+    assert.match(evidence.text, /\+staged-only/);
+    assert.equal(paths.length, 2);
+    assert.equal(await readFile(paths[0], "utf8"), large);
+    assert.deepEqual(await readFile(paths[1]), Buffer.from([137, 80, 78, 71]));
+    assert.equal((await stat(paths[0])).mode & 0o077, 0);
+  } finally {
+    await evidence.dispose();
+  }
+  for (const file of paths) await assert.rejects(stat(file), { code: "ENOENT" });
+});
+
+test("a named untracked file reaches the patch without changing the index", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-untracked-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  await git("init", "-b", "main");
+  const name = "new [a] @notes";
+  await writeFile(join(dir, name), "first line\n");
+  await writeFile(join(dir, "unrelated"), "unrelated content\n");
+  assert.deepEqual(await reviewTarget(dir, name), { target: name, attachments: [] });
+  for (const head of [false, true]) {
+    if (head) await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base");
+    const { patch } = await reviewDiff(dir, name);
+    assert.match(patch, /new file mode/);
+    assert.match(patch, /\+first line/);
+    assert.doesNotMatch(patch, /unrelated/);
+    assert.equal((await git("ls-files")).stdout, "");
+    assert.equal((await reviewDiff(dir)).patch, "");
+  }
+});
+
+test("a named directory includes tracked and untracked children while respecting ignore rules", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-directory-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  await git("init", "-b", "main");
+  await mkdir(join(dir, "code"));
+  await writeFile(join(dir, ".gitignore"), "*.log\n");
+  await writeFile(join(dir, "code/old.txt"), "baseline\n");
+  await git("add", ".");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base");
+  await writeFile(join(dir, "code/old.txt"), "tracked change\n");
+  await writeFile(join(dir, "code/new file.txt"), "new child\n");
+  await writeFile(join(dir, "code/secret.log"), "ignored child\n");
+  await git("init", "code/separate");
+  await writeFile(join(dir, "code/separate/app.txt"), "separate checkout\n");
+  const { patch } = await reviewDiff(dir, "code");
+  assert.match(patch, /\+tracked change/);
+  assert.match(patch, /\+new child/);
+  assert.doesNotMatch(patch, /ignored child|separate checkout/);
+  assert.doesNotMatch((await git("ls-files")).stdout, /new file/);
+});
+
+test("explicit staged review reads the index when the working copy matches HEAD", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-index-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  await git("init", "-b", "main");
+  await writeFile(join(dir, "code.txt"), "baseline\n");
+  await git("add", "code.txt");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base");
+  await writeFile(join(dir, "code.txt"), "indexed change\n");
+  await git("add", "code.txt");
+  await writeFile(join(dir, "code.txt"), "baseline\n");
+  assert.equal((await reviewDiff(dir, "code.txt")).patch, "");
+  assert.match((await reviewDiff(dir, "staged changes to code.txt")).patch, /\+indexed change/);
+  assert.match((await reviewDiff(dir, "", undefined, { staged: true })).patch, /\+indexed change/);
+  assert.deepEqual(await reviewDiff(dir, "main", undefined, { allowUnresolved: true }), { target: "main", branch: "main" });
+});
+
+test("an implicit comparison without a merge base still reviews working changes", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-base-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "main");
+  await git("commit", "--allow-empty", "-m", "main");
+  await git("switch", "--orphan", "topic");
+  await writeFile(join(dir, "check.py"), "old\n");
+  await git("add", "check.py");
+  await git("commit", "-m", "independent root");
+  await assert.rejects(reviewDiff(dir, "check.py"), /No merge base/);
+  await writeFile(join(dir, "check.py"), "changed\n");
+  const { patch } = await reviewDiff(dir, "check.py");
+  assert.match(patch, /No merge base/);
+  assert.match(patch, /\+changed/);
+  await assert.rejects(reviewDiff(dir, "main...HEAD"), /no merge base/i);
+});
+
+test("path-targeted reviews include staged and committed deletions", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-deletion-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "main");
+  await mkdir(join(dir, "removed"));
+  for (const name of ["removed/a[1].txt", "removed/a1.txt", "keep.txt"]) await writeFile(join(dir, name), "original\n");
+  await git("add", ".");
+  await git("commit", "-m", "baseline");
+  await git("switch", "-c", "topic");
+  await git("rm", "-r", "removed");
+  await writeFile(join(dir, "keep.txt"), "unrelated\n");
+  for (const state of ["staged", "committed"]) {
+    if (state === "committed") await git("commit", "-m", "remove directory");
+    const file = await reviewDiff(dir, "removed/a[1].txt");
+    assert.match(file.patch, /deleted file mode/);
+    assert.doesNotMatch(file.patch, /a1\.txt|keep\.txt/);
+    const directory = await reviewDiff(dir, "removed");
+    assert.equal(directory.patch.match(/deleted file mode/g).length, 2);
+    assert.doesNotMatch(directory.patch, /keep\.txt/);
+  }
+  assert.match((await reviewDiff(dir, "main...HEAD")).patch, /deleted file mode/);
+  // Both branches deleted this file. It still appears in main...HEAD.
+  await git("switch", "main");
+  await git("rm", "-r", "removed");
+  await git("commit", "-m", "independent deletion on main");
+  await git("switch", "topic");
+  assert.match((await reviewDiff(dir, "removed/a[1].txt")).patch, /deleted file mode/);
+  await assert.rejects(reviewDiff(dir, "never-existed.txt"), /Unknown branch, revision, or path/);
+});
+
+test("forks prefer literal filenames and can defer unresolved text to the reviewer", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-target-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  await git("init", "-b", "main");
+  for (const name of ["@a.py", "a.py b.py", "clean"]) await writeFile(join(dir, name), "old\n");
+  await git("add", ".");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base");
+  const forkDiff = name => reviewDiff(dir, name, undefined, { allowUnresolved: true });
+  for (const name of ["@a.py", "a.py b.py"]) {
+    await writeFile(join(dir, name), "literal\n");
+    assert.match((await forkDiff(name)).patch, /\+literal/);
+  }
+  assert.equal((await forkDiff("clean")).patch, "");
+  assert.deepEqual(await forkDiff("@missing"), { target: "@missing" });
+  const manyPaths = Array.from({ length: 36 }, (_, i) => "file_" + i + ".py").join(" ");
+  assert.deepEqual(await forkDiff(manyPaths), { target: manyPaths });
+  await assert.rejects(reviewDiff(dir, "@missing"), /Unknown branch, revision, or path/);
+});
+
+test("diff continuations cover the patch once and reject a changed diff", () => {
+  const firstPage = "x".repeat(DIFF_PAGE_SIZE);
+  const secondPage = "y".repeat(DIFF_PAGE_SIZE);
+  const patch = firstPage + secondPage + "end";
+  const first = diffPage(patch);
+  assert.ok(first.content[0].text.endsWith("\n\n" + firstPage));
+  const second = diffPage(patch, first.details.next);
+  assert.ok(second.content[0].text.endsWith("\n\n" + secondPage));
+  const last = diffPage(patch, second.details.next);
+  assert.equal(last.content[0].text, "end");
+  assert.equal(last.details.next, undefined);
+  assert.throws(() => diffPage("changed" + patch, first.details.next), /changed/);
+  assert.throws(() => diffPage(patch, first.details.next.replace(/:\d+$/, ":1")), /offset/);
+  assert.equal(diffPage("").details.emptyDiff, true);
+});
+
+test("PR and MR references resolve against their explicit URL or the checkout remote", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-host-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  assert.equal(await reviewHost(dir, "42"), "GitHub");
+  await git("init");
+  await git("remote", "add", "upstream", "ssh://git@altssh.gitlab.com:443/group/repo.git");
+  assert.equal(await reviewHost(dir, "42"), "GitLab");
+  await git("remote", "add", "origin", "https://github.com/org/repo.git");
+  assert.equal(await reviewHost(dir, "42"), "GitHub");
+  assert.equal(await reviewHost(dir, "!42"), "GitLab");
+  assert.equal(await reviewHost(dir, "https://gitlab.com/group/sub/repo/-/merge_requests/42"), "GitLab");
+  await git("remote", "set-url", "origin", "https://gitlab.com/group/repo.git");
+  assert.equal(await reviewHost(dir, "42"), "GitLab");
+  assert.equal(await reviewHost(dir, "https://github.com/org/repo/pull/42"), "GitHub");
+  assert.equal(await reviewHost(dir, "https://github.com/org/repo/pull/42?tab=files#discussion_r1"), "GitHub");
+  assert.equal(await reviewHost(dir, "https://github.com/org/repo/issues/42#comment"), undefined);
+  assert.equal(await reviewHost(dir, "some-file"), undefined);
+});
+
+// ai() emits one of two sentences; the count is max(2, min(8, ceil(lines / 150))).
+test("the finder budget hint is upstream's two sentences with the clamped count", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-budget-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", args, { cwd: dir });
+  await git("init", "-b", "main");
+  await git("config", "user.email", "test@example.com");
+  await git("config", "user.name", "Test");
+  await writeFile(join(dir, "big.txt"), "seed\n");
+  await git("add", "-A");
+  await git("commit", "-m", "seed");
+  await git("checkout", "-b", "feature");
+  await writeFile(join(dir, "big.txt"), "line\n".repeat(900));
+  await git("add", "-A");
+  await git("commit", "-m", "grow");
+  await git("branch", "--set-upstream-to=main");
+
+  // 900 added + 1 deleted = 901 changed lines -> ceil(901 / 150) = 7 finders.
+  assert.equal(
+    await finderBudget(dir, "main...HEAD"),
+    "This diff is about 901 lines. Spawn about 7 finder subagents (min 2, max 8) — scale your investigation depth to the diff size rather than using a fixed large fleet.\n\n",
+  );
+  assert.equal(
+    await finderBudget(dir, ""),
+    "The committed diff (@{upstream}...HEAD) is about 901 lines. Uncommitted changes aren't counted here, so treat this as a floor — start with about 7 finder subagents (min 2, max 8) and scale up if Phase 0 finds additional working-tree scope.\n\n",
+  );
+
+  // A target that is not a range, an empty diff, and a missing repository all
+  // mean "no hint" rather than a thrown error.
+  assert.equal(await finderBudget(dir, "src/app.js"), "");
+  assert.equal(await finderBudget(dir, "HEAD...HEAD"), "");
+  assert.equal(await finderBudget(join(dir, "missing"), ""), "");
+});

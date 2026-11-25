@@ -6,19 +6,34 @@ Review code and apply behavior-preserving cleanups inside Pi. The extension uses
 pi install npm:@ssh352/pi-review
 ```
 
+To use a local checkout, set this extension’s source in Pi’s `packages` settings to the absolute path of the checkout. Reload Pi to use it.
+
 ## Commands
 
 | Command | Behavior |
 | --- | --- |
-| `/code-review [high\|max] [target] [--max-findings n\|all\|default] [--fix] [--comment]` | Review changes and report findings with file, line, and concrete evidence. |
+| `/code-review [low\|medium\|high\|xhigh\|max] [target] [--max-findings n\|all\|default] [--fix] [--comment]` | Review changes and report findings with file, line, and concrete evidence. |
 | `/review` | Alias for `/code-review`, with identical arguments and preferences. |
 | `/simplify [target]` | Four independent reviewers look for reuse, simplification, efficiency, and root-cause improvements. Pi applies the in-scope, behavior-preserving fixes and summarizes skipped suggestions. |
 
 With no target, the review covers the committed branch diff and tracked changes in the working tree. Targets can be a branch, Git revision range, file, directory, GitHub PR number or URL, or GitLab merge request (`!123` or URL). GitHub and GitLab targets require `gh` and `glab` respectively, with access to the target. Findings on remote targets are based on the remote diff. Applying fixes requires matching local files.
 
-**High** uses one reviewer and eight review angles. The default report limit is 10. **Max** uses ten independent reviewers, deduplicates findings, checks each distinct candidate with a fresh verifier, and runs one final sweep for missed issues. Its default limit is 15. Explicit effort and finding-limit choices persist across Pi sessions. First use defaults to high.
+Review effort sets the recipe and default finding limit.
+
+| Effort | Review recipe | Default limit |
+| --- | --- | --- |
+| **low** | One pass over the diff hunks, skipping test files. | 4 |
+| **medium**, **high** | Eight review angles in one context, with deduplication. | 10 |
+| **xhigh** | Ten review angles in one context, followed by a sweep for missed findings. | 15 |
+| **max** | Ten review angles delegated to subagents, followed by verification and a sweep. With no subagent tool, Pi runs all angles inline with a deduplication check and a sweep. | 15 |
+
+The command uses the explicit effort, the saved effort, or the session effort, in that order. It falls back to **medium** when the session effort is unavailable. Effort and finding-limit choices made in Pi’s terminal UI persist across sessions.
 
 `--comment` requests inline GitHub PR comments or one GitLab MR note. `--fix` requests edits in the current working tree. A plain review reports its results in Pi.
+
+Set `PI_REVIEW_REPORT_FINDINGS=1` to enable structured findings by default. You can also enable the `report_findings` tool through Pi’s `--tools` option.
+
+With `pi-subagents` enabled, the foreground review delegates finders, verifiers and the sweep through the manager's structured delegation API. The manager tracks each run, applies its spawn budget, and returns the result to the lead. Children receive the captured diff and read-only tools, including during `--fix`. Extensions can observe these launches through the manager's delegation events.
 
 ```text
 /code-review
