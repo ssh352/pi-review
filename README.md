@@ -18,7 +18,7 @@ To use a local checkout, set this extension’s source in Pi’s `packages` sett
 
 With no target, the review covers the committed branch diff and tracked changes in the working tree. Targets can be a branch, Git revision range, file, directory, GitHub PR number or URL, or GitLab merge request (`!123` or URL). GitHub and GitLab targets require `gh` and `glab` respectively, with access to the target. Findings on remote targets are based on the remote diff. Applying fixes requires matching local files.
 
-Review effort sets the recipe and default finding limit.
+Review effort sets the recipe, default finding limit, and the reviewers' thinking level, as in Claude Code. When the model cannot think at the requested level, the review says which level it uses instead.
 
 | Effort | Review recipe | Default limit |
 | --- | --- | --- |

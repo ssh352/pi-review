@@ -3,7 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseReview, reviewSettings } from "../src/options.js";
+import { parseReview, reviewSettings, thinkingNotice } from "../src/options.js";
 
 test("local effort, aliases and unavailable cloud review follow the command routing", () => {
   for (const level of ["low", "medium", "high", "xhigh", "max"]) {
@@ -60,4 +60,21 @@ test("reviewSettings leaves the limit to the selected cell", async () => {
   assert.equal((await reviewSettings(dir, parseReview(""))).effort, "low");
   await reviewSettings(dir, parseReview("med"));
   assert.equal((await reviewSettings(dir, parseReview(""))).effort, "medium");
+});
+
+// Pi clamps at the provider boundary (pi-ai clampThinkingLevel) while the recipe
+// and the reviewer transcript keep the requested level, so the mismatch is
+// reported rather than silently paid for.
+test("an effort the model cannot think at is reported, not rewritten", () => {
+  const sparse = { reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" } };
+  assert.equal(thinkingNotice(sparse, "high"), undefined);
+  assert.match(thinkingNotice(sparse, "medium"), /does not support medium thinking.*runs at high/);
+  assert.match(thinkingNotice(sparse, "xhigh"), /runs at max/);
+  const qwen = { reasoning: true, thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: "medium", high: null, xhigh: "xhigh", max: null } };
+  assert.match(thinkingNotice(qwen, "max"), /does not support max thinking.*runs at xhigh/);
+  // xhigh and max need an explicit map entry, so a plain reasoning model loses them.
+  assert.match(thinkingNotice({ reasoning: true }, "max"), /runs at high/);
+  assert.equal(thinkingNotice({ reasoning: true }, "medium"), undefined);
+  assert.match(thinkingNotice({ reasoning: false }, "high"), /has no reasoning.*runs without thinking/);
+  assert.equal(thinkingNotice(undefined, "high"), undefined);
 });

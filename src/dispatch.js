@@ -81,8 +81,12 @@ export function foregroundDispatch(pi) {
     try {
       pi.registerProvider(provider, {
         api: provider, baseUrl: "local://review", apiKey: "local", streamSimple: stream,
-        models: [{ id: "foreground", name: "Code review", reasoning: task.restricted ? model.reasoning : false,
-          thinkingLevelMap: task.restricted ? model.thinkingLevelMap : undefined, input: model.input,
+        // Inherit the real model's thinking capability on both branches. The
+        // non-restricted stream never reaches a provider, but Pi still clamps the
+        // session level against the model it is switching to, so declaring the
+        // stub non-reasoning would park the session at "off" for the run.
+        models: [{ id: "foreground", name: "Code review", reasoning: model.reasoning,
+          thinkingLevelMap: model.thinkingLevelMap, input: model.input,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow: model.contextWindow, maxTokens: model.maxTokens }],
       });

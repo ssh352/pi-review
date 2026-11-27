@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { parseReview, reviewSettings, unquote } from "./src/options.js";
+import { parseReview, reviewSettings, thinkingNotice, unquote } from "./src/options.js";
 import { diffPage, gitLabReference, reviewDiff, reviewHost, reviewTarget } from "./src/diff.js";
 import { foregroundDispatch } from "./src/dispatch.js";
 import { foregroundReview, planFor, runWorkflow, simplifyReview } from "./src/workflow.js";
@@ -229,6 +229,8 @@ export default function register(pi) {
     const limit = reviewLimit(cell, options.limit, typed);
     if (options.reusedLimit) options.notices.push("Reusing --max-findings " + options.limit + ". Pass --max-findings default to restore the usual limit.");
     if (options.limit !== undefined && limit !== options.limit) options.notices.push("This review supports up to " + limit + " findings.");
+    const clamped = thinkingNotice(ctx.model, thinking);
+    if (clamped) options.notices.push(clamped);
     const { target, attachments } = await reviewTarget(ctx.cwd, options.target);
     if (attachments.length) options.target = unquote(target);
     const calls = await attachmentCalls(ctx.cwd, attachments, tools);
@@ -316,13 +318,13 @@ export default function register(pi) {
 
   pi.registerTool({
     name: "pi_review_changes", label: "Review changes",
-    description: "Review a Git diff using the current Pi model. Effort runs from low (one pass) to max (fan-out, verify, sweep); the model's row in the effort table picks the cell. Simplify finds behavior-preserving cleanups. All worker agents are read-only.",
+    description: "Review a Git diff using the current Pi model. Effort runs from low (one pass) to max (fan-out, verify, sweep); the effort table picks the cell. Simplify finds behavior-preserving cleanups. All worker agents are read-only.",
     parameters: Type.Object({
       operation: Type.Union([Type.Literal("review"), Type.Literal("simplify")]),
       target: Type.String({ description: "Empty for the current diff, otherwise a PR, merge request, branch or path." }),
       effort: Type.Optional(Type.Union([
         Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max"),
-      ], { description: "Review effort. The model's row in the effort table picks the cell; low runs one pass, medium/high inline angles with dedup, xhigh/max fan out and verify." })),
+      ], { description: "Review effort. The effort table picks the cell; low runs one pass, medium/high inline angles with dedup, xhigh/max fan out and verify." })),
       limit: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Literal("all")])),
       format: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("diff")], { description: "text runs a foreground fork. diff returns the patch for the current reviewer to inspect." })),
       cursor: Type.Optional(Type.String({ description: "Continuation from the previous diff page." })),

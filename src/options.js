@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 
 // The five local levels upstream accepts (`fe`); "ultra" is its cloud review.
 const LEVELS = ["low", "medium", "high", "xhigh", "max"];
@@ -98,4 +99,16 @@ export async function reviewSettings(dir, parsed, sessionEffort, { persist = tru
   const notices = [...parsed.notices];
   if (!parsed.effort && !parsed.ultra && LEVELS.includes(savedEffort)) notices.push("Reusing " + effort + " review effort. Type a level to change it.");
   return { ...parsed, effort, limit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
+}
+
+// Pi clamps a level the concrete model cannot honour when the request is built
+// (pi-ai clampThinkingLevel), and src/worker.js still records the requested
+// level in the reviewer transcript, so without a notice the recipe buys
+// reasoning the wire never carries. Report it; never rewrite the effort, since
+// the cell's angles and caps are worth having at any thinking level.
+export function thinkingNotice(model, effort) {
+  if (!model || !effort || getSupportedThinkingLevels(model).includes(effort)) return undefined;
+  if (!model.reasoning) return "This model has no reasoning, so this " + effort + "-effort review runs without thinking.";
+  return "This model does not support " + effort + " thinking, so this " + effort + "-effort review runs at " +
+    clampThinkingLevel(model, effort) + ".";
 }

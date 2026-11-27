@@ -127,7 +127,11 @@ esac
   const subagentExtension = join(dir, "test-subagent.js");
   await writeFile(subagentExtension, 'export default pi => pi.registerTool({ name: "subagent", label: "Subagent", description: "Available to this session", parameters: {type:"object",properties:{}}, async execute() { throw Error("Unexpected outer delegation"); } });');
   const provider = { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", api: "openai-completions", apiKey: "fixture",
-    models: modes.map(id => ({ id, reasoning: true, contextWindow: 128000, maxTokens: 2048 })) };
+    // The fixture modes stand in for models that can think at every review
+    // effort; bare-no-map deliberately cannot, for the clamp notice.
+    models: [...modes, "bare-no-map"].map(id => ({ id, reasoning: true, contextWindow: 128000, maxTokens: 2048,
+      thinkingLevelMap: id === "bare-no-map" ? undefined
+        : { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } })) };
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { fixture: provider } }));
   const git = (...args) => exec("git", args, { cwd: dir });
   await git("init", "-b", "main");
@@ -186,6 +190,10 @@ esac
       const update = events.find(e => e.type === "tool_execution_update" && e.partialResult.details?.activity === "read review.txt");
       assert.ok(update && events.indexOf(update) < events.indexOf(report));
     }
+  });
+  await t.test("an effort the model cannot think at is reported, not silently clamped", async () => {
+    const stdout = await cli("bare-no-map", "text", [], "/review max");
+    assert.match(stdout, /This model does not support max thinking, so this max-effort review runs at high\./);
   });
   await t.test("plain print returns the complete report and restores the selected provider for the next prompt", async () => {
     assert.equal((await cli("fork", "text", [], "/review high")).trim(), JSON.stringify([finding]));
