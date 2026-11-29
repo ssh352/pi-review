@@ -179,7 +179,7 @@ esac
     }
     if (mode === "fork") {
       assert.equal(report.result.details.effort, "medium");
-      await assert.rejects(readFile(join(agentDir, "ssh352-pi-review", "effort"), "utf8"), { code: "ENOENT" });
+      await assert.rejects(readFile(join(agentDir, "extensions", "ssh352-pi-review", "config.json"), "utf8"), { code: "ENOENT" });
       const repoReads = events.filter(e => e.type === "tool_execution_end" && e.toolName === "bash");
       assert.deepEqual(repoReads.map(e => e.isError), [false, false, false, false]);
       for (const [i, needle] of ["history.txt:1:sentinel", "fixture", "sentinel before", "sentinel before"].entries()) {
@@ -444,8 +444,7 @@ esac
     await screen(/read review\.txt|read completed/);
     release();
     await screen(/The check is disabled\./);
-    const preferences = join(agentDir, "ssh352-pi-review");
-    assert.equal(await readFile(join(preferences, "effort"), "utf8"), '"high"');
-    assert.equal(await readFile(join(preferences, "limit"), "utf8"), "5");
+    const preferences = join(agentDir, "extensions", "ssh352-pi-review", "config.json");
+    assert.deepEqual(JSON.parse(await readFile(preferences, "utf8")), { effort: "high", limit: 5 });
   });
 });

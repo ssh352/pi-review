@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -87,8 +87,7 @@ test("a non-persisting call uses the typed value without writing it", async () =
   assert.equal(settings.effort, "xhigh");
   assert.equal(settings.limit, 7);
   assert.equal(settings.requestedLimit, 7);
-  await assert.rejects(readFile(join(dir, "effort")), { code: "ENOENT" });
-  await assert.rejects(readFile(join(dir, "limit")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(dir, "config.json")), { code: "ENOENT" });
 });
 
 test("a non-persisting call still reuses what the terminal UI saved", async () => {
@@ -99,7 +98,7 @@ test("a non-persisting call still reuses what the terminal UI saved", async () =
   assert.equal(reuse.limit, 7);
   assert.equal(reuse.reusedLimit, true);
   assert.match(reuse.notices.join(" "), /Reusing xhigh review effort/);
-  assert.equal(await readFile(join(dir, "effort"), "utf8"), "\"xhigh\"");
+  assert.deepEqual(JSON.parse(await readFile(join(dir, "config.json"), "utf8")), { effort: "xhigh", limit: 7 });
 });
 
 // reviewLimit compares numbers, so "default" must arrive as undefined. Left as
@@ -118,5 +117,27 @@ test("--max-findings default never reaches the limit as a string", async () => {
   assert.equal(stuck.limit, undefined);
   assert.equal(stuck.reusedLimit, false);
   assert.match(stuck.notices.join(" "), /clears the saved limit only in Pi's terminal UI\. This review uses the usual limit and keeps 5 saved/);
-  assert.equal(await readFile(join(dir, "limit"), "utf8"), "5");
+  assert.deepEqual(JSON.parse(await readFile(join(dir, "config.json"), "utf8")), { limit: 5 });
+});
+
+// The first save wrote one file per value. Fold those into the config file once
+// and delete them, without letting a cleared key take the other one with it.
+test("a legacy per-value store is migrated and removed at the first persisted change", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-review-options-"));
+  const dir = join(root, "extensions", "ssh352-pi-review");
+  const legacy = join(root, "ssh352-pi-review");
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, "effort"), '"xhigh"');
+  await writeFile(join(legacy, "limit"), "7");
+  const reused = await reviewSettings(dir, parseReview(""), "low", { persist: false, legacy });
+  assert.equal(reused.effort, "xhigh");
+  assert.equal(reused.limit, 7);
+  assert.match(reused.notices.join(" "), /Reusing xhigh review effort/);
+  await assert.rejects(readFile(join(dir, "config.json")), { code: "ENOENT" });
+  const cleared = await reviewSettings(dir, parseReview("--max-findings default"), "low", { legacy });
+  assert.equal(cleared.limit, undefined);
+  assert.equal(cleared.effort, "xhigh");
+  assert.deepEqual(JSON.parse(await readFile(join(dir, "config.json"), "utf8")), { effort: "xhigh" });
+  await assert.rejects(readFile(join(legacy, "effort")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(legacy, "limit")), { code: "ENOENT" });
 });

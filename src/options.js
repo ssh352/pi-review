@@ -61,24 +61,11 @@ export function unquote(value) {
   return value.trim().replace(/^"([^"]*)"$|^'([^']*)'$/, (_, a, b) => a ?? b);
 }
 
-async function setting(dir, key, update, persist) {
-  if (update !== undefined && !persist) return update === "default" ? undefined : update;
-  const path = join(dir, key);
-  if (update === "default") {
-    await rm(path, { force: true });
-    return undefined;
-  }
-  if (update !== undefined) {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const temp = path + "." + randomUUID();
-    try {
-      await writeFile(temp, JSON.stringify(update), { mode: 0o600 });
-      await rename(temp, path);
-    } finally {
-      await rm(temp, { force: true });
-    }
-    return update;
-  }
+// Everything this extension remembers lives in one file it owns, so a reader has
+// one place to look and a change is one atomic write instead of two.
+const FILE = "config.json";
+
+async function readJson(path) {
   try { return JSON.parse(await readFile(path, "utf8")); }
   catch (error) {
     if (error.code === "ENOENT" || error instanceof SyntaxError) return undefined;
@@ -86,31 +73,61 @@ async function setting(dir, key, update, persist) {
   }
 }
 
-export async function reviewSettings(dir, parsed, sessionEffort, { persist = true } = {}) {
-  const [savedEffort, savedLimit] = await Promise.all([
-    setting(dir, "effort", parsed.effort, persist),
-    setting(dir, "limit", parsed.limit, persist),
-  ]);
-  const fallback = LEVELS.includes(sessionEffort) ? sessionEffort : "medium";
-  const effort = parsed.ultra ? "max" : LEVELS.includes(savedEffort) ? savedEffort : fallback;
-  // With no saved limit, the tool uses the recipe's default for this effort.
-  const limit = savedLimit === "all" || (Number.isSafeInteger(savedLimit) && savedLimit > 0)
-    ? savedLimit : undefined;
-  // "default" is a request to clear the saved value, never a limit of its own.
-  // `limit` above is already the effective value for the recipe: setting()
-  // resolved "default" to undefined, so reviewLimit only ever sees a number or
-  // "all". requestedLimit reports what the user typed, for the notice only.
-  const requestedLimit = parsed.limit === "default" ? undefined : parsed.limit;
-  // Only the terminal UI persists, so a scripted `default` resets this review
-  // and leaves the file alone. Say so when a value is still there to surprise.
-  let staleLimit;
-  if (parsed.limit === "default" && !persist) {
-    const saved = await setting(dir, "limit", undefined, persist);
-    if (saved === "all" || (Number.isSafeInteger(saved) && saved > 0)) staleLimit = saved;
+const isLimit = value => value === "all" || (Number.isSafeInteger(value) && value > 0);
+
+async function writeConfig(dir, config) {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, FILE);
+  const temp = path + "." + randomUUID();
+  try {
+    await writeFile(temp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
   }
+}
+
+export async function reviewSettings(dir, parsed, sessionEffort, { persist = true, legacy } = {}) {
+  const stored = await readJson(join(dir, FILE));
+  const saved = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  // Earlier versions kept one file per value. Read those as a fallback and drop
+  // them at the first persisted change so the two stores cannot disagree.
+  let savedEffort = saved.effort;
+  let savedLimit = saved.limit;
+  if (legacy) {
+    if (savedEffort === undefined) savedEffort = await readJson(join(legacy, "effort"));
+    if (savedLimit === undefined) savedLimit = await readJson(join(legacy, "limit"));
+  }
+  const next = { ...saved };
+  if (parsed.effort !== undefined) next.effort = parsed.effort;
+  if (parsed.limit === "default") delete next.limit;
+  else if (parsed.limit !== undefined) next.limit = parsed.limit;
+  // A typed value wins over the legacy file and "default" clears instead of
+  // resurrecting it, so only a key the user did not touch falls back.
+  if (next.effort === undefined && parsed.effort === undefined) next.effort = savedEffort;
+  if (next.limit === undefined && parsed.limit === undefined) next.limit = savedLimit;
+  const state = {};
+  if (LEVELS.includes(next.effort)) state.effort = next.effort;
+  if (isLimit(next.limit)) state.limit = next.limit;
+  if (persist && (parsed.effort !== undefined || parsed.limit !== undefined)) {
+    await writeConfig(dir, state);
+    if (legacy) await Promise.all(["effort", "limit"].map(key => rm(join(legacy, key), { force: true })));
+  }
+  const fallback = LEVELS.includes(sessionEffort) ? sessionEffort : "medium";
+  const effort = parsed.ultra ? "max" : LEVELS.includes(state.effort) ? state.effort : fallback;
+  // "default" is a request to clear the saved value, never a limit of its own:
+  // reviewLimit just compares numbers, so it only ever sees a number or "all".
+  // requestedLimit reports what the user typed, and only feeds the notice.
+  const requestedLimit = parsed.limit === "default" ? undefined : parsed.limit;
+  // A typed `default` drops this run to the recipe's own limit either way;
+  // upstream's reuse gate only fires when no flag was typed at all. Only the
+  // terminal UI persists, so a scripted `default` leaves the file alone — say
+  // so when a value is still there to surprise.
+  const keptLimit = isLimit(savedLimit) ? savedLimit : undefined;
+  const limit = isLimit(state.limit) ? state.limit : undefined;
   const notices = [...parsed.notices];
   if (!parsed.effort && !parsed.ultra && LEVELS.includes(savedEffort)) notices.push("Reusing " + effort + " review effort. Type a level to change it.");
-  if (staleLimit !== undefined) notices.push("--max-findings default clears the saved limit only in Pi's terminal UI. This review uses the usual limit and keeps " + staleLimit + " saved.");
+  if (parsed.limit === "default" && !persist && keptLimit !== undefined) notices.push("--max-findings default clears the saved limit only in Pi's terminal UI. This review uses the usual limit and keeps " + keptLimit + " saved.");
   return { ...parsed, effort, limit, requestedLimit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
 }
 

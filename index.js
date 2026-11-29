@@ -216,8 +216,8 @@ export default function register(pi) {
     let options;
     try {
       options = operation === "simplify" ? { target: unquote(raw) }
-        : await reviewSettings(join(getAgentDir(), "ssh352-pi-review"), parseReview(raw), ctx.thinkingLevel,
-          { persist: ctx.mode === "tui" });
+        : await reviewSettings(join(getAgentDir(), "extensions", "ssh352-pi-review"), parseReview(raw), ctx.thinkingLevel,
+          { persist: ctx.mode === "tui", legacy: join(getAgentDir(), "ssh352-pi-review") });
     } catch (error) {
       return { action: "transform", text: "Tell the user their /" + match[1] + " command could not start: " + error.message };
     }
