@@ -24,7 +24,8 @@
 //                            verifier prompt: `Xt`/`$s` address the
 //                            orchestrator and only say to spawn one. The stage
 //                            therefore carries upstream's verdict doctrine
-//                            (`Ds`, or `Ms` for the recall cell) verbatim plus
+//                            (`Ds`; `Ms` is the model-keyed recall twin the port
+//                            does not carry) verbatim plus
 //                            the candidate, and exactly one line naming the
 //                            reply shape the stage protocol validates. The
 //                            fan-out recall cells also keep upstream `ro`'s
@@ -57,17 +58,19 @@
 //                  (`high effort → 3+5 angles × 6 candidates …`): upstream
 //                  spawns the finder itself and prints the tag only to the
 //                  orchestrator, so the stage needs it to know what it is.
-//   verifyPrompt   `Ds`/`Ms` verbatim, then two pi-only lines: `Candidate:`
+//   verifyPrompt   `Ds` verbatim (`Ms` is its recall-biased twin in the
+//                  model-keyed `high` cell, which is not ported), then two
+//                  pi-only lines: `Candidate:`
 //                  plus the JSON, and "Return one JSON object with `verdict` …"
 //                  — the stage protocol validates that shape, upstream's
 //                  verifier answers into the orchestrator's context instead.
 //   sweepPrompt    `Us` verbatim, then the contract, then `Previous candidates:`
 //                  plus the verified JSON: upstream keeps that list in context,
 //                  a stage must be handed it.
-// The inline cells have no spine at all: `inlineAnglesPrompt`, `singlePassPrompt`
-// and `minimalPrompt` are `mo`/`Bs`, `to`/`oo`/`ho` and `tt` end to end, which is
-// why the parity harness compares those three without normalising anything but
-// `phase0`, the conventions angle and the tt gather sentence.
+// The inline cells have no spine at all: `inlineAnglesPrompt` and
+// `singlePassPrompt` are `mo`/`Bs` and `to` end to end, which is why the parity
+// harness compares those two without normalising anything but `phase0` and the
+// conventions angle.
 // Text that is pi-only (coverage notes, `deduplicate`'s JSON grouping format,
 // the stage prompts' JSON protocols, and `inlineReview`'s assembly) is marked
 // as such where it appears.
@@ -398,9 +401,6 @@ const acceptFindings = value => findingsFrom(value);
 acceptFindings.report = true;
 
 // The lead-ins, verbatim from the cells that use them.
-const leadInPrecision = `You are reviewing for **precision** at medium effort: every finding you surface
-should be one a maintainer would act on.`;
-
 const leadInHigh = `You are reviewing for **recall** at high effort: catch every real bug a careful
 reviewer would catch in one sitting. At this level, catching real bugs matters
 more than avoiding false positives. Err on the side of surfacing.`;
@@ -413,60 +413,11 @@ const leadInMax = `You are reviewing for **recall** at maximum effort: catch eve
 this level, catching real bugs matters more than avoiding false positives — a
 missed bug ships. Err on the side of surfacing.`;
 
-const leadInCorrectness = `You are reviewing for **correctness bugs**: surface every plausible bug. At this
-level, catching real bugs matters more than avoiding false positives — err on
-the side of surfacing.`;
-
-// Ms: the recall-biased verification rules.
-const plausibleByDefault = `**PLAUSIBLE by default** — do not refute a candidate for being "speculative" or
-"depends on runtime state" when the state is realistic: concurrency races,
-nil/undefined on a rare-but-reachable path (error handler, cold cache, missing
-optional field), falsy-zero treated as missing, off-by-one on a boundary the
-code does not exclude, retry storms / partial failures, regex/allowlist that
-lost an anchor. These are PLAUSIBLE.
-
-**REFUTED** only when constructible from the code: factually wrong (quote the
-actual line); provably impossible (type/constant/invariant — show it); already
-handled in this diff (cite the guard); or pure style with no observable effect.`;
-
-// $s: 1-vote, recall-biased verify recipe.
-const verifyRecall = `## Phase 2 — Verify (1-vote, recall-biased)
-
-Dedup near-duplicates (same defect, same location, same reason → keep one). For
-each remaining candidate, run **one verifier** via the subagent tool:
-give it the diff, the relevant file(s), and the candidate; it returns exactly
-one of **CONFIRMED / PLAUSIBLE / REFUTED**.
-
-${plausibleByDefault}
-
-Keep **CONFIRMED and PLAUSIBLE**. Drop REFUTED.
-`;
-
 // Ks() dispatch: which cell runs which topology. `tag` is the cell's own header
 // line, so the prompt names the cell the table actually selected.
 const PLAN = {
-  // `low` names which low-effort builder this cell uses: to, oo, or ho. They
-  // differ only in their output sentence and floor (chunk-00828.js:1552, :1589,
-  // :1795).
-  low: { kind: "single", low: "to", tag: "low effort → 1 diff pass → no verify", cap: 4, skipTests: true },
-  "low-sonnet5": {
-    kind: "single",
-    low: "oo",
-    tag: "low effort → 1 diff pass → no verify → ≥min(files,4) findings",
-    cap: 4,
-    skipTests: true,
-  },
-  "o48-low-v1": { kind: "single", low: "ho", tag: "low effort → 1 diff pass → no verify", cap: 8, skipTests: false },
-  "o5-bmin": { kind: "minimal", tag: "minimal prompt → single careful diff pass", cap: 15 },
-  "o48-med-v1": {
-    kind: "inline",
-    tag: "medium effort → 8 inline angles → dedup (no verify)",
-    angles: sharedAngles,
-    perAngle: 6,
-    leadIn: leadInCorrectness,
-    sweep: false,
-    cap: 8,
-  },
+  // `to`: one careful pass over the diff, hunk-only, no verify.
+  low: { kind: "single", tag: "low effort → 1 diff pass → no verify", cap: 4, skipTests: true },
   "o48-high-v1": {
     kind: "inline",
     tag: "high effort → 8 inline angles → dedup (no verify)",
@@ -482,39 +433,6 @@ const PLAN = {
     angles: maxAngles,
     perAngle: 8,
     leadIn: leadInXhigh,
-    sweep: true,
-    cap: 15,
-  },
-  medium: {
-    kind: "fanout",
-    tag: "medium effort → 3+5 angles × 6 candidates → 1-vote verify",
-    angles: sharedAngles,
-    perAngle: 6,
-    leadIn: leadInPrecision,
-    verify: verifyThreeState,
-    recall: false,
-    sweep: false,
-    cap: 8,
-  },
-  high: {
-    kind: "fanout",
-    tag: "high effort → 3+5 angles × 6 candidates → 1-vote verify (recall-biased)",
-    angles: sharedAngles,
-    perAngle: 6,
-    leadIn: leadInHigh,
-    verify: verifyRecall,
-    recall: false,
-    sweep: false,
-    cap: 10,
-  },
-  xhigh: {
-    kind: "fanout",
-    tag: "xhigh effort → 5+5 angles × 8 candidates → 1-vote verify → sweep",
-    angles: maxAngles,
-    perAngle: 8,
-    leadIn: leadInXhigh,
-    verify: verifyThreeState,
-    recall: true,
     sweep: true,
     cap: 15,
   },
@@ -542,8 +460,8 @@ const shapeOf = count =>
     ? "5 correctness angles + 3 cleanup angles + 1 altitude angle + 1 conventions angle"
     : "3 correctness angles + 3 cleanup angles + 1 altitude angle + 1 conventions angle";
 
-// mo / fo / go / Bs: the single-context cells — every angle runs in THIS pass,
-// no verify. Sentence for sentence upstream's mo and Bs.
+// mo / Bs: the single-context cells — every angle runs in THIS pass, no verify.
+// Sentence for sentence upstream's mo and Bs.
 function inlineAnglesPrompt(plan, stated, scope = phase0, output = reportContract) {
   const count = plan.angles.length;
   const perAngle = plan.perAngle;
@@ -610,34 +528,7 @@ const hunkEntry = `each entry has
 \`file\`, \`line\`, \`summary\`, \`short_summary\` (≤60 characters), and
 \`failure_scenario\`.`;
 
-function singlePassOutput(variant, stated, typed) {
-  const s = stated === "all" ? 4 : Math.min(4, stated);
-  if (variant === "oo")
-    return typed
-      ? `Target **min(files_changed, 4) findings**, most-severe first, reported
-in one report_findings call with \`{level, findings}\` — each
-entry has \`file\`, \`line\`, \`summary\`, \`short_summary\` (≤60 characters),
-and \`failure_scenario\`. If you have fewer, do one more pass focused on the
-largest changed file and on any **removed** code blocks. Call it with an
-empty findings array only if the diff is trivially correct after that pass.
-Do not also print the findings as text.
-`
-      : `Target **min(files_changed, 4) findings**, most-severe first, one
-line each: \`path/to/file.ext:123 — what's wrong and the concrete failure\`.
-If you have fewer, do one more pass focused on the largest changed file
-and on any **removed** code blocks. Output \`(none)\` only if the diff is
-trivially correct after that pass.
-`;
-  if (variant === "ho")
-    return typed
-      ? `Report ${ye(stated)}, most-severe first, in one
-report_findings call with \`{level, findings}\` — ${hunkEntry}
-Target at least min(files_changed, ${s}) findings — if you see fewer, widen to other hunks in the same diff before stopping. If fewer than ${s} genuine findings exist, report what you have. Do not also print the findings as text.
-`
-      : `Output ${ye(stated)}, most-severe first, one line each:
-\`path/to/file.ext:123 — what's wrong and the concrete failure\`.
-Target at least min(files_changed, ${s}) findings — if you see fewer, widen to other hunks in the same diff before stopping. If fewer than ${s} genuine findings exist, emit what you have.
-`;
+function singlePassOutput(stated, typed) {
   return typed
     ? `Report ${ye(stated)}, most-severe first, in one
 report_findings call with \`{level, findings}\` — ${hunkEntry} If nothing qualifies, call it with an empty findings
@@ -651,9 +542,7 @@ report_findings tool even if it is available.
 }
 
 function singlePassPrompt(plan, stated, typed = true, gather) {
-  const variant = plan.low ?? "to";
-  const header = variant === "oo" ? plan.tag : plan.tag + " → " + H(stated);
-  return `\`${header}\`
+  return `\`${plan.tag} → ${H(stated)}\`
 
 ## Turn 1 — read
 
@@ -662,32 +551,7 @@ ${gather ?? gatherDiff}${plan.skipTests ? skipTestHunks + "\n" : " "}No subagent
 ## Turn 2 — findings
 
 ${hunkFindings}
-${singlePassOutput(variant, stated, typed)}`;
-}
-
-// tt: the minimal single-pass recipe.
-const ttGather = `Run \`git diff @{upstream}...HEAD\` (or \`git diff main...HEAD\` / \`git diff HEAD~1\`
-if there's no upstream) to get the unified diff under review. If there are
-uncommitted changes, or the range diff is empty, also run \`git diff HEAD\` and
-include the working-tree changes in scope — the review often runs before the
-commit. If a PR number, branch name, or file path was passed as an argument,
-review that target instead. Treat this diff as the review scope.`;
-
-function minimalPrompt(plan, stated, scope = ttGather, canReport = true) {
-  const cap = stated === "all" ? "every finding" : `at most ${stated} ${findingsWord(stated)}`;
-  const submit = canReport
-    ? `submit ${cap} via the report_findings tool, filling its fields as defined — for each: the file path and start line, a severity, and a comment that states the issue and the concrete scenario in which the code misbehaves.`
-    : `state ${cap} in your final reply, one line each as \`file:line — summary\`; the report_findings tool is not available in this run.`;
-  return `\`${plan.tag} → ${H(stated)}\`
-
-You are reviewing a pull request for real bugs. ${scope}
-
-Review the diff as a careful senior engineer would: read every hunk, open the surrounding files for context as needed (Read, Grep, git log/blame/show), and hunt for correctness issues — wrong or inverted conditions, off-by-one, null/undefined dereference, missing \`await\`, dropped error handling, removed guards or validations, broken callers of changed functions, races. Prefer real failure modes over style; every finding needs a concrete scenario in which the code misbehaves.
-
-When you are done, ${submit} Quality over quantity: include everything you genuinely believe is a real issue, and nothing you don't.
-${canReport ? `
-After the tool call, also restate the findings in your final reply — one line each, \`file:line — summary\` — so they stay visible in sessions that do not render tool output.
-` : ""}`;
+${singlePassOutput(stated, typed)}`;
 }
 
 // et(): what a cell runs when the delegation tool is missing — one inline pass.
@@ -725,12 +589,11 @@ ${output(stated)}${js}`;
 
 // The normal slash command gives Pi's foreground agent the whole recipe.
 // Native tool calls then appear in the transcript as the review runs.
-export function foregroundReview(cell, limit, { subagents, typed, captured = false, canReport = true, gather }) {
+export function foregroundReview(cell, limit, { subagents, typed, captured = false, gather }) {
   const plan = planFor(cell);
   const scope = gather ?? (captured ? phase0 : "## Phase 0 — Gather the diff\n\nRun `git diff @{upstream}...HEAD` (or `git diff main...HEAD` / `git diff HEAD~1`\nif there's no upstream) to get the unified diff under review. If there are\nuncommitted changes, or the range diff is empty, also run `git diff HEAD` and\ninclude the working-tree changes in scope — the review often runs before the\ncommit. If a PR number, branch name, or file path was passed as an argument,\nreview that target instead. Treat this diff as the review scope.\n");
   const output = typed ? reportContract : jsonContract;
   if (plan.kind === "single") return singlePassPrompt(plan, limit, typed, gather);
-  if (plan.kind === "minimal") return minimalPrompt(plan, limit, gather ?? ttGather, canReport);
   if (plan.kind === "inline") return inlineAnglesPrompt(plan, limit, scope, output);
   if (!subagents) return inlineFallback(plan, cell, limit, scope, output);
 
@@ -761,7 +624,7 @@ Run **${count} independent finder angles** via the subagent tool. ${candidates}
 
 ${plan.angles.map(item => item.text).join("\n")}
 ${le}
-${plan.sweep ? "" : candidateRules + "\n\n"}${plan.verify}
+${plan.verify}
 ${recall}${output(limit)}`;
 }
 
@@ -784,15 +647,11 @@ ${reportContract(plan.perAngle)}`;
 
 // The verifier gets the verdict doctrine without the orchestration around it.
 // Upstream has no verifier prompt (the spawn sentence in `Xt`/`$s` is written to
-// the orchestrator), so this is `Ds` (`Ms` for the recall cell) plus the
-// candidate and one line naming the reply shape the stage protocol needs.
-const recallBiased = plan => plan.verify === verifyRecall;
-
+// the orchestrator), so this is `Ds` plus the candidate and one line naming the
+// reply shape the stage protocol needs.
 function verifyPrompt(finding, plan) {
-  const biased = recallBiased(plan);
-  const doctrine = biased ? plausibleByDefault : verdictDefs;
   const recall = plan.recall ? "\n\nDo NOT drop on uncertainty." : "";
-  return `${doctrine}${recall}
+  return `${verdictDefs}${recall}
 
 Candidate:
 ${JSON.stringify(finding)}
@@ -840,7 +699,7 @@ async function parallel(items, action, attempt) {
   return { values, failures };
 }
 
-async function deduplicate(items, ask, coverage, attempt, biased = false) {
+async function deduplicate(items, ask, coverage, attempt) {
   if (items.length < 2) return items;
   // Unlike an angle finder, the sweep can discover any kind of issue. Resolve
   // a specific sweep slug in the existing dedup pass before enforcing the cap.
@@ -849,10 +708,8 @@ async function deduplicate(items, ask, coverage, attempt, biased = false) {
     ? 'Return {"groups":[[index,...],...],"categories":{"index":"broad category",...}}. Classify each of these indices by the actual finding: ' +
       unresolved.join(", ") + ". Use one of " + Object.keys(CATEGORY_RANK).join(", ") + "."
     : "Return a JSON array of groups of zero-based indices.";
-  // Xt's dedup rule for the 3-state cells, $s's for the recall-biased one.
-  const rule = biased
-    ? "Dedup near-duplicates (same defect, same location, same reason → keep one)."
-    : "Dedup candidates that point at the same line/mechanism, keeping the one with the most concrete failure scenario.";
+  // Xt's dedup rule for the 3-state cells.
+  const rule = "Dedup candidates that point at the same line/mechanism, keeping the one with the most concrete failure scenario.";
   const prompt = rule + " " + format +
     // Upstream's ordering clause (`le`), reused rather than restated.
     " Order groups most severe first. " + outranks + " Cover each index exactly once. Put the best-supported description first in each group.\n" +
@@ -966,13 +823,12 @@ export function simplifyReview(target, subagents) {
 export function inlineReview({ operation, effort, target, limit, cell }) {
   if (operation === "simplify") return simplifyReview(target, false);
   const plan = planForEffort(cell, effort ?? "high");
-  // Upstream's builders carry the cap as a parameter default (`to = (e, n = 4)`,
-  // `ho = (e, n = 8)`, `tt = (e = 15)`); the pi cell table carries the same
-  // numbers, so an omitted limit falls back to the cell's cap instead of NaN.
+  // Upstream's builder carries the cap as a parameter default (`to = (e, n = 4)`);
+  // the pi cell table carries the same number, so an omitted limit falls back to
+  // the cell's cap instead of NaN.
   const stated = statedOf(limit ?? plan.cap);
   const targetLine = target ? "Review target: " + JSON.stringify(target) + ".\n\n" : "";
   if (plan.kind === "single") return singlePassPrompt(plan, stated, false, targetLine + gatherDiff);
-  if (plan.kind === "minimal") return minimalPrompt(plan, stated, targetLine + ttGather, false);
   if (plan.kind === "inline") return inlineAnglesPrompt(plan, stated, targetLine + phase0, jsonContract);
   return inlineFallback(plan, effort ?? "high", stated, targetLine + phase0, jsonContract);
 }
@@ -987,11 +843,9 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   if (operation === "simplify") return runSimplify({ limit }, ask, attempt, coverage);
   const plan = planForEffort(cell, effort);
 
-  // to / oo / ho / tt: one stage, no fan-out, no verify.
-  if (plan.kind === "single" || plan.kind === "minimal") {
-    const stage = plan.kind === "minimal" ? "Review" : "Review pass";
-    const prompt = plan.kind === "minimal" ? minimalPrompt(plan, statedOf(limit)) : singlePassPrompt(plan, statedOf(limit));
-    const result = await attempt(() => ask(stage, prompt, acceptFindings));
+  // to: one stage, no fan-out, no verify.
+  if (plan.kind === "single") {
+    const result = await attempt(() => ask("Review pass", singlePassPrompt(plan, statedOf(limit)), acceptFindings));
     if (!result.ok) {
       coverage.failedStages.push(result.reason);
       coverage.narrative = result.text.slice(0, 4000);
@@ -1022,7 +876,7 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   if (candidates.length === 0) {
     coverage.narrative = batches.failures.map(failure => failure.text).filter(Boolean).join("\n\n").slice(0, 4000);
   }
-  const pool = await deduplicate(candidates, ask, coverage, attempt, recallBiased(plan));
+  const pool = await deduplicate(candidates, ask, coverage, attempt);
 
   const verify = await parallel(pool, ({ finding }) => ask("Verify: " + finding.file + ":" + (finding.line ?? "?"), verifyPrompt(finding, plan), verdictFrom), attempt);
   const verified = pool.map(({ finding, rank }, index) => {
@@ -1043,7 +897,7 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   if (!swept.ok) coverage.failedStages.push("Gap sweep: " + swept.reason);
   const extra = swept.ok ? swept.value ?? [] : [];
   const combined = extra.length
-    ? await deduplicate([...kept, ...extra.slice(0, 8).map(finding => candidate(finding))], ask, coverage, attempt, recallBiased(plan))
+    ? await deduplicate([...kept, ...extra.slice(0, 8).map(finding => candidate(finding))], ask, coverage, attempt)
     : kept;
   return { findings: finalFindings(combined, limit), coverage };
 }

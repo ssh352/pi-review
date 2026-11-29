@@ -271,7 +271,7 @@ export default function register(pi) {
       "Run this " + options.effort + "-effort review directly with Pi's tools. " +
         (gather ? "Use pi_review_changes only to read the diff." : "Do not call pi_review_changes."),
     ];
-    parts.push(foregroundReview(cell, limit, { typed, subagents, canReport: tools.includes("report_findings"), gather }));
+    parts.push(foregroundReview(cell, limit, { typed, subagents, gather }));
     if (plan.angles) parts.push("The user-level Pi agent directory is " + JSON.stringify(resolve(getAgentDir())) +
       ". Include this path and the conventions instructions in any delegated conventions check.");
     if (childModel) parts.push("Use the read-only reviewer agent for standard finders, verifiers and the sweep. Its review model and effort are " +

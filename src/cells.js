@@ -1,10 +1,10 @@
 import { MAX_FINDINGS } from "./schema.js";
 
 // Pi reviews with the session's model, so this port selects a recipe by effort
-// alone; upstream also selects by model (`o48-*` = opus-4-8, `o5-*` = opus-5,
-// `low-sonnet5`), and those cells plus the `medium`/`high`/`xhigh` fan-out
-// aliases are kept for reference only. Only the four values below are
-// reachable: assert that in test/cells.test.js before relying on any other.
+// alone. Upstream also selects by model — `o48-*` (opus-4-8), `o5-*` (opus-5),
+// `low-sonnet5` — and those cells are not ported: there is no model dimension
+// here to select them with. Only the four values below exist as recipes, and
+// test/cells.test.js pins that.
 export const DEFAULT_CELLS = Object.freeze({
   low: "low",
   medium: "o48-high-v1",
@@ -16,16 +16,9 @@ export const DEFAULT_CELLS = Object.freeze({
 // Default finding limit for each review recipe.
 export const CAPS = Object.freeze({
   low: 4,
-  "low-sonnet5": 4,
-  medium: 8,
-  high: 10,
-  xhigh: 15,
-  max: 15,
-  "o48-low-v1": 8,
-  "o48-med-v1": 8,
   "o48-high-v1": 10,
   "o48-xhigh-v1": 15,
-  "o5-bmin": 15,
+  max: 15,
 });
 
 export function cellFor(effort) {
@@ -38,8 +31,7 @@ export function capFor(cell) {
 }
 
 export function reviewLimit(cell, requested, typed) {
-  if (cell === "low-sonnet5") return "all";
   const limit = requested ?? capFor(cell);
-  if (!typed && cell !== "o5-bmin") return limit;
+  if (!typed) return limit;
   return limit === "all" ? MAX_FINDINGS : Math.min(limit, MAX_FINDINGS);
 }

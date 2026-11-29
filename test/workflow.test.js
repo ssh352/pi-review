@@ -174,23 +174,21 @@ test("ten empty finders leave the final sweep free to find a defect", async () =
 });
 
 test("finder and sweep budgets survive a final limit of one", async () => {
-  for (const [cell, budget] of [["max", 8], ["medium", 6]]) {
-    const prompts = [];
-    const otherwise = fakeAsk({ findings: 0, prompts });
-    const ask = (stage, prompt, accept) => {
-      if (stage === "Finder: diff scan") {
-        prompts.push({ stage, prompt });
-        return accept([row("diff scan", 0), row("diff scan", 1)]);
-      }
-      if (stage === "Verify: src/diff-scan0.ts:1") return accept({ verdict: "REFUTED", reason: "Handled" });
-      return otherwise(stage, prompt, accept);
-    };
-    const result = await runWorkflow({ operation: "review", cell, effort: cell, limit: 1 }, ask);
-    assert.deepEqual(result.findings.map(item => item.file), ["src/diff-scan1.ts"]);
-    const collectors = prompts.filter(({ stage }) => stage.startsWith("Finder:") || stage === "Gap sweep");
-    assert.equal(collectors.length, cell === "max" ? 11 : 8);
-    for (const { prompt } of collectors) assert.ok(prompt.includes("at most " + budget + " entries"));
-  }
+  const prompts = [];
+  const otherwise = fakeAsk({ findings: 0, prompts });
+  const ask = (stage, prompt, accept) => {
+    if (stage === "Finder: diff scan") {
+      prompts.push({ stage, prompt });
+      return accept([row("diff scan", 0), row("diff scan", 1)]);
+    }
+    if (stage === "Verify: src/diff-scan0.ts:1") return accept({ verdict: "REFUTED", reason: "Handled" });
+    return otherwise(stage, prompt, accept);
+  };
+  const result = await runWorkflow({ operation: "review", cell: "max", effort: "max", limit: 1 }, ask);
+  assert.deepEqual(result.findings.map(item => item.file), ["src/diff-scan1.ts"]);
+  const collectors = prompts.filter(({ stage }) => stage.startsWith("Finder:") || stage === "Gap sweep");
+  assert.equal(collectors.length, 11);
+  for (const { prompt } of collectors) assert.ok(prompt.includes("at most 8 entries"));
 });
 
 test("custom categories keep their source priority through deduplication, verification and sweep", async () => {
@@ -307,43 +305,27 @@ test("low cells run one diff pass and never verify", async () => {
     assert.doesNotMatch(prompts[0].prompt, /## Phase 2/);
     assert.equal(result.findings.length, 4, effort + " honours its cap");
   }
-  // o5-bmin: the minimal prompt, still one stage.
-  const minimal = [];
-  await runWorkflow({ operation: "review", effort: "high", limit: 15, cell: "o5-bmin" }, fakeAsk({ prompts: minimal }));
-  assert.deepEqual(minimal.map(item => item.stage), ["Review"]);
-  assert.match(minimal[0].prompt, /minimal prompt/);
 });
 
 test("the eight-angle inline recipe deduplicates without verification", async () => {
   const prompts = [];
-  await runWorkflow({ operation: "review", effort: "medium", limit: 8, cell: "o48-med-v1" }, fakeAsk({ prompts }));
+  await runWorkflow({ operation: "review", effort: "medium", limit: 8 }, fakeAsk({ prompts }));
   assert.deepEqual(prompts.map(item => item.stage), ["Review"]);
   assert.match(prompts[0].prompt, /8 inline angles/);
   assert.match(prompts[0].prompt, /Dedup only \(no verify\)/);
 });
 
-test("the eight-angle fan-out recipes verify findings", async () => {
-  const medium = [];
-  await runWorkflow({ operation: "review", effort: "medium", limit: 8, cell: "medium" }, fakeAsk({ prompts: medium }));
-  assert.equal(medium.filter(item => item.stage.startsWith("Finder: ")).length, 8);
-  assert.ok(medium.some(item => item.stage.startsWith("Verify: ")), "medium verifies");
-  assert.ok(!medium.some(item => item.stage === "Gap sweep"), "medium does not sweep");
-  assert.match(medium.find(item => item.stage.startsWith("Verify: ")).prompt, /\*\*REFUTED\*\*/);
-  assert.doesNotMatch(medium.find(item => item.stage.startsWith("Verify: ")).prompt, /PLAUSIBLE by default/);
-
-  const high = [];
-  await runWorkflow({ operation: "review", effort: "high", limit: 10, cell: "high" }, fakeAsk({ prompts: high }));
-  const verifier = high.find(item => item.stage.startsWith("Verify: ")).prompt;
-  assert.match(verifier, /\*\*PLAUSIBLE by default\*\*/, "high uses the recall-biased doctrine");
-  assert.match(verifier, /PLAUSIBLE by default/);
-});
-
-test("the xhigh cell sweeps, and so does max", async () => {
+test("the max fan-out verifies findings, then sweeps for gaps", async () => {
   const prompts = [];
-  await runWorkflow({ operation: "review", effort: "xhigh", limit: 15, cell: "xhigh" }, fakeAsk({ prompts }));
+  await runWorkflow({ operation: "review", effort: "max", limit: 15 }, fakeAsk({ prompts }));
   assert.equal(prompts.filter(item => item.stage.startsWith("Finder: ")).length, 10);
-  assert.ok(prompts.some(item => item.stage === "Gap sweep"));
-  assert.match(prompts.find(item => item.stage.startsWith("Verify: ")).prompt, /Do NOT drop on uncertainty/);
+  const verifier = prompts.find(item => item.stage.startsWith("Verify: "));
+  assert.ok(verifier, "max verifies");
+  assert.match(verifier.prompt, /\*\*REFUTED\*\*/, "the 3-state doctrine");
+  assert.doesNotMatch(verifier.prompt, /PLAUSIBLE by default/);
+  assert.match(verifier.prompt, /Do NOT drop on uncertainty/, "recall cells say so");
+  assert.ok(prompts.some(item => item.stage === "Gap sweep"), "max sweeps");
+  assert.match(prompts.find(item => item.stage.startsWith("Finder: ")).prompt, /half-believed/, "finders still get the candidate rule");
 });
 
 test("an unknown cell falls back to the default high cell", async () => {
@@ -353,21 +335,15 @@ test("an unknown cell falls back to the default high cell", async () => {
   assert.match(prompts[0].prompt, /8 inline angles/);
 });
 
-// Upstream keeps the "Pass every candidate …" paragraph in no, io and mo
-// (chunk-00828.js:1676, :1708, :1867) and omits it from ro (:1748) and Bs (the
-// inline sweep, :1909). The asymmetry is upstream's, so it is pinned here.
+// Upstream keeps the "Pass every candidate …" paragraph in the finder prompts and
+// in the inline recipe (`mo`, chunk-00828.js:1867), and omits it from the sweep
+// cells (`ro` :1748, `Bs` :1909). Only `max` fans out, and it sweeps, so the
+// paragraph survives in finder prompts and disappears from the orchestrator's.
 test("the candidate-rules paragraph appears exactly where upstream has it", () => {
   const present = /half-believed/;
-  for (const [cell, cap] of [["medium", 8], ["high", 10]]) {
-    assert.match(foregroundReview(cell, cap, { subagents: true, typed: true }), present, cell);
-  }
-  for (const [cell, cap] of [["xhigh", 15], ["max", 15]]) {
-    assert.doesNotMatch(foregroundReview(cell, cap, { subagents: true, typed: true }), present, cell);
-  }
-  for (const [cell, cap] of [["o48-med-v1", 8], ["o48-high-v1", 10]]) {
-    assert.match(foregroundReview(cell, cap, { subagents: false, typed: false }), present, cell);
-  }
-  assert.doesNotMatch(foregroundReview("o48-xhigh-v1", 15, { subagents: false, typed: false }), present);
+  assert.match(foregroundReview("o48-high-v1", 10, { subagents: false, typed: false }), present, "o48-high-v1");
+  assert.doesNotMatch(foregroundReview("o48-xhigh-v1", 15, { subagents: false, typed: false }), present, "o48-xhigh-v1");
+  assert.doesNotMatch(foregroundReview("max", 15, { subagents: true, typed: true }), present, "max");
 });
 
 // /simplify is upstream `dr` / `cr` (chunk-00828.js:4183, :4213).
