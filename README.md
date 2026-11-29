@@ -27,7 +27,9 @@ Review effort sets the recipe, default finding limit, and the reviewers' thinkin
 | **xhigh** | Ten review angles in one context, followed by a sweep for missed findings. | 15 |
 | **max** | Ten review angles delegated to subagents, followed by verification and a sweep. With no subagent tool, Pi runs all angles inline with a deduplication check and a sweep. | 15 |
 
-The command uses the explicit effort, the saved effort, or the session effort, in that order. It falls back to **medium** when the session effort is unavailable. Effort and finding-limit choices made in Pi’s terminal UI persist across sessions.
+The command uses the explicit effort, the saved effort, or the session effort, in that order. It falls back to **medium** when the session effort is unavailable, including when the session level is `off` or `minimal`.
+
+Effort and finding-limit choices made in Pi’s terminal UI persist across sessions as the files `effort` and `limit` in `<agent directory>/ssh352-pi-review/` (`~/.pi/agent/ssh352-pi-review/` for a default install). These are not keys in Pi’s `settings.json`. A saved effort is replaced by the next explicit level but cannot be cleared, and `--max-findings default` clears the saved limit only in the terminal UI: in scripted or other non-terminal sessions it applies to that review alone and the saved limit returns on the next one (the review says so when a value is still stored). The tool path (`pi_review_changes`) uses its own `effort` argument and never reads these files.
 
 `--comment` requests inline GitHub PR comments or one GitLab MR note. `--fix` requests edits in the current working tree. A plain review reports its results in Pi.
 

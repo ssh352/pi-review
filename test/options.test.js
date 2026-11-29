@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -32,7 +32,7 @@ test("--max-findings takes all, default, or a positive integer", () => {
   assert.equal(parseReview("--max-findings 3 --max-findings bad").limit, undefined);
 });
 
-// Upstream warns with `ei` on the raw token (chunk-00828.js:2189-2190), so a
+// Upstream warns with `ei` on the raw token (chunk-00828.js:2146, :2190), so a
 // level-shaped word that is not a level is a target plus a notice, and a
 // decorated level stays silent.
 test("an unrecognized effort warns about the raw token", () => {
@@ -77,4 +77,46 @@ test("an effort the model cannot think at is reported, not rewritten", () => {
   assert.equal(thinkingNotice({ reasoning: true }, "medium"), undefined);
   assert.match(thinkingNotice({ reasoning: false }, "high"), /has no reasoning.*runs without thinking/);
   assert.equal(thinkingNotice(undefined, "high"), undefined);
+});
+
+// Only Pi's terminal UI persists. A scripted call must still honour what the
+// user typed last, but it must not write.
+test("a non-persisting call uses the typed value without writing it", async () => {
+  const dir = join(await mkdtemp(join(tmpdir(), "pi-review-options-")), "ssh352-pi-review");
+  const settings = await reviewSettings(dir, parseReview("xhigh --max-findings 7"), "low", { persist: false });
+  assert.equal(settings.effort, "xhigh");
+  assert.equal(settings.limit, 7);
+  assert.equal(settings.requestedLimit, 7);
+  await assert.rejects(readFile(join(dir, "effort")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(dir, "limit")), { code: "ENOENT" });
+});
+
+test("a non-persisting call still reuses what the terminal UI saved", async () => {
+  const dir = join(await mkdtemp(join(tmpdir(), "pi-review-options-")), "ssh352-pi-review");
+  await reviewSettings(dir, parseReview("xhigh --max-findings 7"), "low");
+  const reuse = await reviewSettings(dir, parseReview(""), "low", { persist: false });
+  assert.equal(reuse.effort, "xhigh");
+  assert.equal(reuse.limit, 7);
+  assert.equal(reuse.reusedLimit, true);
+  assert.match(reuse.notices.join(" "), /Reusing xhigh review effort/);
+  assert.equal(await readFile(join(dir, "effort"), "utf8"), "\"xhigh\"");
+});
+
+// reviewLimit compares numbers, so "default" must arrive as undefined. Left as
+// a string it produced NaN, and the reviewers were told "at most NaN objects".
+test("--max-findings default never reaches the limit as a string", async () => {
+  const dir = join(await mkdtemp(join(tmpdir(), "pi-review-options-")), "ssh352-pi-review");
+  const cleared = await reviewSettings(dir, parseReview("--max-findings default"), "medium");
+  assert.equal(cleared.requestedLimit, undefined);
+  assert.equal(cleared.limit, undefined);
+  assert.equal(cleared.reusedLimit, false);
+  // A scripted call cannot clear the file: the review drops to the recipe's
+  // own limit for this effort and the saved one returns next time.
+  await reviewSettings(dir, parseReview("--max-findings 5"), "medium");
+  const stuck = await reviewSettings(dir, parseReview("--max-findings default"), "medium", { persist: false });
+  assert.equal(stuck.requestedLimit, undefined);
+  assert.equal(stuck.limit, undefined);
+  assert.equal(stuck.reusedLimit, false);
+  assert.match(stuck.notices.join(" "), /clears the saved limit only in Pi's terminal UI\. This review uses the usual limit and keeps 5 saved/);
+  assert.equal(await readFile(join(dir, "limit"), "utf8"), "5");
 });

@@ -353,9 +353,9 @@ test("an unknown cell falls back to the default high cell", async () => {
   assert.match(prompts[0].prompt, /8 inline angles/);
 });
 
-// Upstream keeps the "Pass every candidate …" paragraph in no/io and mo, and
-// omits it from ro (xhigh/max) and Bs (the inline sweep) — chunk-00828.js:1298,
-// :1410, :1440, :1470. The asymmetry is upstream's, so it is pinned here.
+// Upstream keeps the "Pass every candidate …" paragraph in no, io and mo
+// (chunk-00828.js:1676, :1708, :1867) and omits it from ro (:1748) and Bs (the
+// inline sweep, :1909). The asymmetry is upstream's, so it is pinned here.
 test("the candidate-rules paragraph appears exactly where upstream has it", () => {
   const present = /half-believed/;
   for (const [cell, cap] of [["medium", 8], ["high", 10]]) {

@@ -446,7 +446,8 @@ Keep **CONFIRMED and PLAUSIBLE**. Drop REFUTED.
 // line, so the prompt names the cell the table actually selected.
 const PLAN = {
   // `low` names which low-effort builder this cell uses: to, oo, or ho. They
-  // differ only in their output sentence and floor (chunk-00828.js:1552-1646).
+  // differ only in their output sentence and floor (chunk-00828.js:1552, :1589,
+  // :1795).
   low: { kind: "single", low: "to", tag: "low effort → 1 diff pass → no verify", cap: 4, skipTests: true, floor: null },
   "low-sonnet5": {
     kind: "single",

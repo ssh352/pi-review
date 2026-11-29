@@ -343,10 +343,20 @@ esac
       const answer = await cli("fork", "text", tools, "/review");
       assert.match(answer, /^Reusing high review effort\./);
       assert.match(answer, /Reusing --max-findings 5/);
+      // The recipe must honour the reused value, not fall back to the cell cap
+      // while the notice promises 5.
+      assert.ok(!/supports up to/.test(answer));
+      // Without the nested-review tool the same run builds the recipe inline,
+      // and that recipe must carry the reused 5 rather than the cell cap.
+      const inlineAt = requests.length;
+      await cli("fork", "json", ["--tools", "read,report_findings"], "/review");
+      const inline = JSON.stringify(requests[inlineAt].messages);
+      assert.match(inline, /≤5 findings/);
+      assert.match(inline, /at most 5 entries/);
       assert.ok(answer.trimEnd().endsWith(JSON.stringify([finding])));
       assert.equal(await readFile(join(preferences, "effort"), "utf8"), '"high"');
       assert.equal(await readFile(join(preferences, "limit"), "utf8"), "5");
-      assert.ok(requests.slice(before).every(req => !req.available.includes("pi_review_changes") && !req.available.includes("report_findings")));
+      assert.ok(requests.slice(before, inlineAt).every(req => !req.available.includes("pi_review_changes") && !req.available.includes("report_findings")));
     } finally {
       await rm(preferences, { recursive: true, force: true });
     }

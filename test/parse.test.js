@@ -1,4 +1,4 @@
-// The prose report renderer is upstream's `qt` (chunk-00828.js:1372-1402): a
+// The prose report renderer is upstream's `qt` (chunk-00828.js:1377-1402): a
 // numbered `` `file:line`: summary `` list under an "N findings, most severe
 // first" heading, the scenario as a "Failure scenario:" paragraph. Upstream's
 // recovery schema has no verdict field, so no verdict label is ever rendered.

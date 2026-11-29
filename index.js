@@ -228,7 +228,7 @@ export default function register(pi) {
     const typed = ctx.mode !== "print" && tools.includes("report_findings");
     const limit = reviewLimit(cell, options.limit, typed);
     if (options.reusedLimit) options.notices.push("Reusing --max-findings " + options.limit + ". Pass --max-findings default to restore the usual limit.");
-    if (options.limit !== undefined && limit !== options.limit) options.notices.push("This review supports up to " + limit + " findings.");
+    if (options.requestedLimit !== undefined && limit !== options.requestedLimit) options.notices.push("This review supports up to " + limit + " findings.");
     const clamped = thinkingNotice(ctx.model, thinking);
     if (clamped) options.notices.push(clamped);
     const { target, attachments } = await reviewTarget(ctx.cwd, options.target);

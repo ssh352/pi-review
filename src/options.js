@@ -96,9 +96,22 @@ export async function reviewSettings(dir, parsed, sessionEffort, { persist = tru
   // With no saved limit, the tool uses the recipe's default for this effort.
   const limit = savedLimit === "all" || (Number.isSafeInteger(savedLimit) && savedLimit > 0)
     ? savedLimit : undefined;
+  // "default" is a request to clear the saved value, never a limit of its own.
+  // `limit` above is already the effective value for the recipe: setting()
+  // resolved "default" to undefined, so reviewLimit only ever sees a number or
+  // "all". requestedLimit reports what the user typed, for the notice only.
+  const requestedLimit = parsed.limit === "default" ? undefined : parsed.limit;
+  // Only the terminal UI persists, so a scripted `default` resets this review
+  // and leaves the file alone. Say so when a value is still there to surprise.
+  let staleLimit;
+  if (parsed.limit === "default" && !persist) {
+    const saved = await setting(dir, "limit", undefined, persist);
+    if (saved === "all" || (Number.isSafeInteger(saved) && saved > 0)) staleLimit = saved;
+  }
   const notices = [...parsed.notices];
   if (!parsed.effort && !parsed.ultra && LEVELS.includes(savedEffort)) notices.push("Reusing " + effort + " review effort. Type a level to change it.");
-  return { ...parsed, effort, limit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
+  if (staleLimit !== undefined) notices.push("--max-findings default clears the saved limit only in Pi's terminal UI. This review uses the usual limit and keeps " + staleLimit + " saved.");
+  return { ...parsed, effort, limit, requestedLimit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
 }
 
 // Pi clamps a level the concrete model cannot honour when the request is built
