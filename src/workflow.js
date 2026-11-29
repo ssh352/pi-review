@@ -448,16 +448,15 @@ const PLAN = {
   // `low` names which low-effort builder this cell uses: to, oo, or ho. They
   // differ only in their output sentence and floor (chunk-00828.js:1552, :1589,
   // :1795).
-  low: { kind: "single", low: "to", tag: "low effort → 1 diff pass → no verify", cap: 4, skipTests: true, floor: null },
+  low: { kind: "single", low: "to", tag: "low effort → 1 diff pass → no verify", cap: 4, skipTests: true },
   "low-sonnet5": {
     kind: "single",
     low: "oo",
     tag: "low effort → 1 diff pass → no verify → ≥min(files,4) findings",
     cap: 4,
     skipTests: true,
-    floor: 4,
   },
-  "o48-low-v1": { kind: "single", low: "ho", tag: "low effort → 1 diff pass → no verify", cap: 8, skipTests: false, floor: 4 },
+  "o48-low-v1": { kind: "single", low: "ho", tag: "low effort → 1 diff pass → no verify", cap: 8, skipTests: false },
   "o5-bmin": { kind: "minimal", tag: "minimal prompt → single careful diff pass", cap: 15 },
   "o48-med-v1": {
     kind: "inline",

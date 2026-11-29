@@ -1,5 +1,10 @@
 import { MAX_FINDINGS } from "./schema.js";
 
+// Pi reviews with the session's model, so this port selects a recipe by effort
+// alone; upstream also selects by model (`o48-*` = opus-4-8, `o5-*` = opus-5,
+// `low-sonnet5`), and those cells plus the `medium`/`high`/`xhigh` fan-out
+// aliases are kept for reference only. Only the four values below are
+// reachable: assert that in test/cells.test.js before relying on any other.
 export const DEFAULT_CELLS = Object.freeze({
   low: "low",
   medium: "o48-high-v1",

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CAPS, cellFor, capFor, reviewLimit } from "../src/cells.js";
+import { CAPS, DEFAULT_CELLS, cellFor, capFor, reviewLimit } from "../src/cells.js";
+
+const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
 test("the host report contract determines when to clamp a requested limit", () => {
   assert.equal(reviewLimit("o48-high-v1", undefined, true), 10);
@@ -9,6 +11,14 @@ test("the host report contract determines when to clamp a requested limit", () =
   assert.equal(reviewLimit("o48-high-v1", "all", false), "all");
   assert.equal(reviewLimit("o5-bmin", "all", false), 32);
   assert.equal(reviewLimit("low-sonnet5", 1, true), "all");
+});
+
+test("only the effort-keyed cells are reachable", () => {
+  // Upstream keys cells by model as well; this port keys them by effort, so the
+  // model-keyed recipes are reference material. If one becomes reachable, it
+  // needs a recipe and a test of its own.
+  assert.deepEqual([...new Set(Object.values(DEFAULT_CELLS))].sort(), ["low", "max", "o48-high-v1", "o48-xhigh-v1"]);
+  assert.equal(Object.keys(DEFAULT_CELLS).length, LEVELS.length);
 });
 
 test("the review effort selects the Pi recipe", () => {
