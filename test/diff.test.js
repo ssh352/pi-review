@@ -229,3 +229,89 @@ test("the finder budget hint is upstream's two sentences with the clamped count"
   assert.equal(await finderBudget(dir, "HEAD...HEAD"), "");
   assert.equal(await finderBudget(join(dir, "missing"), ""), "");
 });
+
+test("a branch without an upstream falls back to main and keeps both segments", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-upstream-main-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "main");
+  await writeFile(join(dir, "base.txt"), "base\n");
+  await git("add", "base.txt");
+  await git("commit", "-m", "main");
+  await git("switch", "--no-track", "-c", "topic");
+  // Two commits on the branch: main must be preferred over HEAD~1, which would
+  // hide the first one from the committed segment.
+  await writeFile(join(dir, "one.txt"), "one\n");
+  await git("add", "one.txt");
+  await git("commit", "-m", "first topic commit");
+  await writeFile(join(dir, "two.txt"), "two\n");
+  await git("add", "two.txt");
+  await git("commit", "-m", "second topic commit");
+  await writeFile(join(dir, "base.txt"), "working\n");
+  const { patch } = await reviewDiff(dir);
+  assert.match(patch, /Committed changes/);
+  assert.match(patch, /\+one/);
+  assert.match(patch, /\+two/);
+  assert.match(patch, /Working tree relative to HEAD/);
+  assert.match(patch, /\+working/);
+});
+
+test("a detached HEAD without an upstream still reviews", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-detached-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "main");
+  await writeFile(join(dir, "base.txt"), "base\n");
+  await git("add", "base.txt");
+  await git("commit", "-m", "main");
+  await git("switch", "-c", "topic");
+  await writeFile(join(dir, "committed.txt"), "committed\n");
+  await git("add", "committed.txt");
+  await git("commit", "-m", "topic");
+  // `rev-parse @{upstream}` fails with "HEAD does not point to a branch" here.
+  await git("checkout", "--detach");
+  await writeFile(join(dir, "base.txt"), "working\n");
+  const { patch } = await reviewDiff(dir);
+  assert.match(patch, /Committed changes/);
+  assert.match(patch, /\+committed/);
+  assert.match(patch, /\+working/);
+});
+
+test("a branch without an upstream or main falls back to HEAD~1", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-upstream-parent-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "trunk");
+  await writeFile(join(dir, "base.txt"), "base\n");
+  await git("add", "base.txt");
+  await git("commit", "-m", "root");
+  await writeFile(join(dir, "base.txt"), "second\n");
+  await git("add", "base.txt");
+  await git("commit", "-m", "second");
+  await writeFile(join(dir, "base.txt"), "working\n");
+  const { patch } = await reviewDiff(dir);
+  assert.match(patch, /Committed changes/);
+  assert.match(patch, /\+second/);
+  assert.match(patch, /\+working/);
+});
+
+test("a stale upstream configuration fails instead of falling back to main", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "review-upstream-stale-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir });
+  await git("init", "-b", "main");
+  await git("commit", "--allow-empty", "-m", "main");
+  await git("switch", "-c", "topic");
+  await git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+  await git("config", "branch.topic.remote", "origin");
+  await git("config", "branch.topic.merge", "refs/heads/gone");
+
+  await assert.rejects(reviewDiff(dir), {
+    code: 128,
+    stderr: /upstream branch .* not stored as a remote-tracking branch/,
+  });
+});

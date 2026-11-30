@@ -141,8 +141,8 @@ export async function finderBudget(cwd, target, signal) {
   }
 }
 export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = false, staged = false } = {}) {
-  const run = async (binary, args) => {
-    const { stdout } = await exec(binary, args, { cwd, signal, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const run = async (binary, args, env) => {
+    const { stdout } = await exec(binary, args, { cwd, signal, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     return stdout;
   };
   const git = (...args) => run("git", ["--no-pager", ...args]);
@@ -151,9 +151,19 @@ export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = f
     try { return (await git("merge-base", a, b)).trim(); }
     catch (error) { if (error.code === 1) return undefined; throw error; }
   };
-  const rev = async (ref) => {
-    try { return (await git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")).trim(); }
-    catch (err) { if (err.code === 1) return undefined; throw err; }
+  const rev = async (ref, { allowMissingUpstream = false } = {}) => {
+    const env = allowMissingUpstream ? { ...process.env, LC_ALL: "C" } : undefined;
+    try {
+      return (await run("git", ["--no-pager", "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"], env)).trim();
+    } catch (error) {
+      if (error.code === 1) return undefined;
+      // Git also uses exit 128 when the branch has no upstream or HEAD is detached.
+      if (allowMissingUpstream && error.code === 128 &&
+          /^fatal: (?:no upstream configured for branch '[^\r\n]+'|HEAD does not point to a branch)\r?$/m.test(error.stderr ?? "")) {
+        return undefined;
+      }
+      throw error;
+    }
   };
   const isRepo = async () => {
     try { await git("rev-parse", "--git-dir"); return true; }
@@ -191,7 +201,7 @@ export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = f
     );
   }
   const head = await rev("HEAD");
-  const base = head && (await rev("@{upstream}") ?? await rev("main") ?? await rev("HEAD~1"));
+  const base = head && (await rev("@{upstream}", { allowMissingUpstream: true }) ?? await rev("main") ?? await rev("HEAD~1"));
   const common = base && (base === head ? head : await mergeBase(base, head));
   let paths = [];
   const added = [];
