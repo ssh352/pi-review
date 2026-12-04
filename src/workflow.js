@@ -46,9 +46,8 @@
 //                            upstream keeps in context and a stage must be
 //                            handed).
 //   upstream /simplify `dr`
-//   and `cr`                 -> `simplifyReview`   verbatim apart from the two
-//                            tool names and the `q` -> `phase0` block; the
-//                            target prefix is the command's `Review target:`.
+//   and `cr`                 -> `simplifyReview`   the foreground lead uses `q`
+//                            to gather the diff.
 //   upstream `eo`/`Jt`       -> `reportContract`/`jsonContract`   the tool
 //                            contract and the JSON-block contract, verbatim
 //                            apart from the two tool names above.
@@ -86,15 +85,19 @@ export { MAX_FINDINGS };
 
 // ---- upstream prompt bodies, verbatim (chunk-00828.js:1318-1505) ------------
 
-// q, adapted only where pi already did the work: the diff arrives in the task.
-// Phase 0 is the one block that cannot keep upstream's words: `q` (verbatim.js
-// :52-54) tells the model to RUN `git diff @{upstream}...HEAD` and `git diff
-// HEAD`. A stage receives the captured diff as `Patch` and its tools are
-// read-only, so that instruction would order a call it cannot make; only the
-// last sentence, "Treat this diff as the review scope.", survives unchanged.
-const phase0 = `## Phase 0 — Gather the diff
+const diffHeading = "## Phase 0 — Gather the diff\n\n";
 
-The unified diff under review is in this task as \`Patch\`: \`git diff
+// Upstream `q` tells the foreground lead to gather the diff with Git.
+const gatherGitDiff = `${diffHeading}Run \`git diff @{upstream}...HEAD\` (or \`git diff main...HEAD\` / \`git diff HEAD~1\`
+if there's no upstream) to get the unified diff under review. If there are
+uncommitted changes, or the range diff is empty, also run \`git diff HEAD\` and
+include the working-tree changes in scope — the review often runs before the
+commit. If a PR number, branch name, or file path was passed as an argument,
+review that target instead. Treat this diff as the review scope.
+`;
+
+// Read-only stages receive the captured diff as Patch.
+const phase0 = `${diffHeading}The unified diff under review is in this task as \`Patch\`: \`git diff
 @{upstream}...HEAD\` (or main / HEAD~1 when there is no upstream) unioned with
 the working-tree changes, or the PR, branch, or path target that was passed as
 an argument. Treat this diff as the review scope.
@@ -591,7 +594,7 @@ ${output(stated)}${js}`;
 // Native tool calls then appear in the transcript as the review runs.
 export function foregroundReview(cell, limit, { subagents, typed, captured = false, gather }) {
   const plan = planFor(cell);
-  const scope = gather ?? (captured ? phase0 : "## Phase 0 — Gather the diff\n\nRun `git diff @{upstream}...HEAD` (or `git diff main...HEAD` / `git diff HEAD~1`\nif there's no upstream) to get the unified diff under review. If there are\nuncommitted changes, or the range diff is empty, also run `git diff HEAD` and\ninclude the working-tree changes in scope — the review often runs before the\ncommit. If a PR number, branch name, or file path was passed as an argument,\nreview that target instead. Treat this diff as the review scope.\n");
+  const scope = gather ?? (captured ? phase0 : gatherGitDiff);
   const output = typed ? reportContract : jsonContract;
   if (plan.kind === "single") return singlePassPrompt(plan, limit, typed, gather);
   if (plan.kind === "inline") return inlineAnglesPrompt(plan, limit, scope, output);
@@ -755,17 +758,14 @@ async function runSimplify({ limit }, ask, attempt, coverage) {
 
 const cleanupAngleText = simplifyAngles.map(item => item.text).join("\n");
 
-// Upstream /simplify: `dr` (fan-out) and `cr` (single pass), chunk-00828.js:4183
-// and :4213, with `${gt}` -> `subagent` and `${q}` -> `phase0` (the diff is
-// already in the task as `Patch`). The target prefix is upstream's own
-// `Review target: \`${s}\`` from the command's getPromptForCommand.
-const simplifyFanout = `\`/simplify → 4 cleanup agents in parallel → apply the fixes\`
+// Upstream /simplify: `dr` (fan-out) and `cr` (single pass).
+const simplifyFanout = scope => `\`/simplify → 4 cleanup agents in parallel → apply the fixes\`
 
 You are improving the quality of the changed code, not hunting for bugs. Review
 it for reuse, simplification, efficiency, and altitude issues, then fix what you
 find. Do not look for correctness bugs — that is what \`/code-review\` is for.
 
-${phase0}
+${scope}
 ## Phase 1 — Review (4 cleanup agents in parallel)
 
 Launch **4 independent review agents** via the subagent tool, all in a
@@ -783,7 +783,7 @@ arguing with it. Finish with a brief summary of what was fixed and what was
 skipped (or confirm the code was already clean).
 `;
 
-const simplifyInline = `\`/simplify → subagent tool unavailable → single-pass inline cleanup → apply the fixes\`
+const simplifyInline = scope => `\`/simplify → subagent tool unavailable → single-pass inline cleanup → apply the fixes\`
 
 You are improving the quality of the changed code, not hunting for bugs. Review
 it for reuse, simplification, efficiency, and altitude issues, then fix what you
@@ -793,7 +793,7 @@ The subagent tool isn't available in this context, so the usual
 4-agent fan-out can't run. Work through all four angles below yourself, in
 this same context, in one pass — do not skip an angle for lack of fan-out.
 
-${phase0}
+${scope}
 ## Phase 1 — Review (4 cleanup angles, single pass)
 
 Review the diff against each angle below in turn. For each, note findings with
@@ -813,15 +813,17 @@ review done without the subagent tool, not the full 4-agent
 fan-out, so whoever reads it isn't misled about what actually ran.
 `;
 
-export function simplifyReview(target, subagents) {
-  return (target ? "Review target: \`" + target + "\`\n\n" : "") + (subagents ? simplifyFanout : simplifyInline);
+export function simplifyReview(target, subagents, { captured = false } = {}) {
+  const scope = captured ? phase0 : gatherGitDiff;
+  const recipe = subagents ? simplifyFanout : simplifyInline;
+  return (target ? "Review target: \`" + target + "\`\n\n" : "") + recipe(scope);
 }
 
 // The single-context review a caller falls back to when it cannot run stages at
 // all. It is not a rewritten recipe: it is the same cell builders the stages
 // use, asked as one prompt with no report tool.
 export function inlineReview({ operation, effort, target, limit, cell }) {
-  if (operation === "simplify") return simplifyReview(target, false);
+  if (operation === "simplify") return simplifyReview(target, false, { captured: true });
   const plan = planForEffort(cell, effort ?? "high");
   // Upstream's builder carries the cap as a parameter default (`to = (e, n = 4)`);
   // the pi cell table carries the same number, so an omitted limit falls back to

@@ -8,11 +8,44 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import register from "../index.js";
 
 const exec = promisify(execFile);
 const extension = fileURLToPath(new URL("../index.js", import.meta.url));
 const finding = { file: "review.txt", line: 1, summary: "The check is disabled.", failure_scenario: "A default run skips validation." };
 const expected = "1 finding:\n\n1. `review.txt:1`: The check is disabled.\n\n   Failure scenario: A default run skips validation.";
+
+test("/simplify tells the lead how to gather the diff in both review modes", async () => {
+  const handlers = new Map();
+  let tools = ["bash", "pi_review_changes", "subagent"];
+  register({
+    on: (event, handler) => handlers.set(event, handler),
+    getActiveTools: () => tools,
+    registerTool() {},
+  });
+  const simplify = async command => {
+    const result = await handlers.get("input")({ text: command }, {});
+    assert.equal(result.action, "transform");
+    assert.doesNotMatch(result.text, /already present|is in this task as `Patch`/);
+    return result.text;
+  };
+
+  const fanout = await simplify("/simplify");
+  assert.match(fanout, /Run `git diff @\{upstream\}\.\.\.HEAD`/);
+  assert.match(fanout, /also run `git diff HEAD`/);
+  assert.match(fanout, /Launch \*\*4 independent review agents\*\*/);
+
+  tools = ["bash"];
+  const quotedTarget = '/simplify "src/file with spaces.js"';
+  const inline = await simplify(quotedTarget);
+  assert.match(inline, /^Review target: `"src\/file with spaces\.js"`/);
+  assert.match(inline, /Run `git diff @\{upstream\}\.\.\.HEAD`/);
+  assert.match(inline, /review that target instead/);
+  assert.match(inline, /single-pass inline cleanup/);
+
+  tools = ["pi_review_changes"];
+  assert.equal(await simplify(quotedTarget), inline);
+});
 
 test("Pi exposes review work before returning the report", async t => {
   const dir = await mkdtemp(join(tmpdir(), "review-command-"));

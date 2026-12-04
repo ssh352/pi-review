@@ -86,11 +86,15 @@ test("max deduplicates before verifying and retains plausible and sweep-only fin
 
 test("high uses one reviewer, simplify starts four independent reviewers", async () => {
   const seen = [];
-  const ask = async stage => { seen.push(stage); return []; };
+  const ask = async (stage, prompt) => {
+    seen.push({ stage, prompt });
+    return [];
+  };
   await runWorkflow({ operation: "review", effort: "high", limit: 10 }, ask);
-  assert.deepEqual(seen.splice(0), ["Review"]);
+  assert.deepEqual(seen.splice(0).map(item => item.stage), ["Review"]);
   await runWorkflow({ operation: "simplify", limit: 10 }, ask);
-  assert.deepEqual(seen, ["Finder: reuse", "Finder: simplification", "Finder: efficiency", "Finder: altitude"]);
+  assert.deepEqual(seen.map(item => item.stage), ["Finder: reuse", "Finder: simplification", "Finder: efficiency", "Finder: altitude"]);
+  for (const { prompt } of seen) assert.match(prompt, /is in this task as `Patch`/);
   for (const prompt of [inlineReview({ operation: "simplify" }), simplifyReview("", true)]) {
     assert.deepEqual(Array.from(prompt.matchAll(/^### (.+)$/gm), match => match[1]), ["Reuse", "Simplification", "Efficiency", "Altitude"]);
   }

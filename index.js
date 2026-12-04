@@ -212,17 +212,18 @@ export default function register(pi) {
     }
     if (!match) return { action: "continue" };
     const raw = match[2] || "";
-    const operation = match[1] === "simplify" ? "simplify" : "review";
+    if (match[1] === "simplify") {
+      const subagents = pi.getActiveTools().includes("subagent");
+      return { action: "transform", text: simplifyReview(raw.trim(), subagents) };
+    }
     let options;
     try {
-      options = operation === "simplify" ? { target: unquote(raw) }
-        : await reviewSettings(join(getAgentDir(), "extensions", "ssh352-pi-review"), parseReview(raw), ctx.thinkingLevel,
-          { persist: ctx.mode === "tui", legacy: join(getAgentDir(), "ssh352-pi-review") });
+      options = await reviewSettings(join(getAgentDir(), "extensions", "ssh352-pi-review"), parseReview(raw), ctx.thinkingLevel,
+        { persist: ctx.mode === "tui", legacy: join(getAgentDir(), "ssh352-pi-review") });
     } catch (error) {
       return { action: "transform", text: "Tell the user their /" + match[1] + " command could not start: " + error.message };
     }
     const tools = pi.getActiveTools();
-    if (operation === "simplify") return { action: "transform", text: simplifyReview(options.target, tools.includes("subagent")) };
     const thinking = options.effort;
     const cell = cellFor(thinking);
     const typed = ctx.mode !== "print" && tools.includes("report_findings");
@@ -243,7 +244,7 @@ export default function register(pi) {
     if (options.comment) options.posting = commentInstruction(host, options.target);
     if (!typed && tools.includes("pi_review_changes")) {
       const label = "`" + event.text.trim() + "`";
-      pendingReviews.set(label, { request: { operation, target: options.target, effort: options.effort, limit: options.limit, format: "text" },
+      pendingReviews.set(label, { request: { operation: "review", target: options.target, effort: options.effort, limit: options.limit, format: "text" },
         actions: { fix: options.fix, comment: options.comment, postingHost: options.comment && host, attachmentReads,
           instructions: [options.posting, options.fix && fixInstruction].filter(Boolean).join("\n\n") },
         notices: options.notices });
