@@ -153,10 +153,12 @@ export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = f
   };
   const rev = async (ref, { allowMissingUpstream = false } = {}) => {
     const env = allowMissingUpstream ? { ...process.env, LC_ALL: "C" } : undefined;
+    // Keep Git's diagnostic when deciding whether an upstream is absent or invalid.
+    const quiet = allowMissingUpstream ? [] : ["--quiet"];
     try {
-      return (await run("git", ["--no-pager", "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"], env)).trim();
+      return (await run("git", ["--no-pager", "rev-parse", "--verify", ...quiet, "--end-of-options", ref + "^{commit}"], env)).trim();
     } catch (error) {
-      if (error.code === 1) return undefined;
+      if (!allowMissingUpstream && error.code === 1) return undefined;
       // Git also uses exit 128 when the branch has no upstream or HEAD is detached.
       if (allowMissingUpstream && error.code === 128 &&
           /^fatal: (?:no upstream configured for branch '[^\r\n]+'|HEAD does not point to a branch)\r?$/m.test(error.stderr ?? "")) {
