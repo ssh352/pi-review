@@ -4,6 +4,7 @@ import { access, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:f
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,7 @@ test("/simplify tells the lead how to gather the diff in both review modes", asy
     on: (event, handler) => handlers.set(event, handler),
     getActiveTools: () => tools,
     registerTool() {},
+    registerCommand() {},
   });
   const simplify = async command => {
     const result = await handlers.get("input")({ text: command }, {});
@@ -71,7 +73,17 @@ test("Pi exposes review work before returning the report", async t => {
     const outer = available.includes("pi_review_changes") && !["native", "typed-fixes"].includes(model);
     const restricted = model === "typed-fixes" && !available.includes("bash") && available.includes("pi_review_changes");
     let name, args;
-    if ((outer || restricted) && !used.includes("pi_review_changes") && !messages.some(m => m.content === "Continue normally.")) {
+    if (model === "simplify") {
+      const writes = used.filter(tool => tool === "pi_simplify_write").length;
+      const edits = used.filter(tool => tool === "pi_simplify_edit").length;
+      if (available.includes("pi_simplify_edit") && edits < 2) {
+        name = "pi_simplify_edit";
+        args = { path: "partially-staged.txt", edits: [{ oldText: edits ? "simplified once" : "unstaged", newText: edits ? "simplified twice" : "simplified once" }] };
+      } else if (available.includes("pi_simplify_write") && writes < 3) {
+        name = "pi_simplify_write";
+        args = { path: writes ? "edited-later.txt" : "created-by-simplify.txt", content: `simplified ${writes}\n` };
+      }
+    } else if ((outer || restricted) && !used.includes("pi_review_changes") && !messages.some(m => m.content === "Continue normally.")) {
       name = "pi_review_changes";
       args = { operation: "review", target: "", effort: model === "max" ? "max" : "high" };
       if (restricted) args = { operation: "review", target: "", format: "diff" };
@@ -162,7 +174,7 @@ esac
   const provider = { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", api: "openai-completions", apiKey: "fixture",
     // The fixture modes stand in for models that can think at every review
     // effort; bare-no-map deliberately cannot, for the clamp notice.
-    models: [...modes, "bare-no-map"].map(id => ({ id, reasoning: true, contextWindow: 128000, maxTokens: 2048,
+    models: [...modes, "bare-no-map", "simplify"].map(id => ({ id, reasoning: true, contextWindow: 128000, maxTokens: 2048,
       thinkingLevelMap: id === "bare-no-map" ? undefined
         : { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } })) };
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { fixture: provider } }));
@@ -179,7 +191,8 @@ esac
   const env = { ...process.env, PATH: bin + ":" + process.env.PATH, REVIEW_CLI_LOG: cliLog, REVIEW_REMOTE_PATCH: join(dir, "remote.diff"),
     PI_REVIEW_REPORT_FINDINGS: "", PI_CODING_AGENT_DIR: agentDir };
   const cli = async (mode, output, selected, ...prompts) => {
-    const args = selected.includes("--session-dir") ? baseArgs.filter(arg => arg !== "--no-session") : baseArgs;
+    const args = selected.some(arg => arg === "--session-dir" || arg === "--session")
+      ? baseArgs.filter(arg => arg !== "--no-session") : baseArgs;
     const run = exec("pi", ["-p", "--mode", output, ...args, "--model", mode, ...selected, ...prompts],
       { cwd: dir, env, timeout: 30000, maxBuffer: 2 ** 22 });
     run.child.stdin.end();
@@ -479,5 +492,69 @@ esac
     await screen(/The check is disabled\./);
     const preferences = join(agentDir, "extensions", "ssh352-pi-review", "config.json");
     assert.deepEqual(JSON.parse(await readFile(preferences, "utf8")), { effort: "high", limit: 5 });
+  });
+  await t.test("simplify undo resumes the checkpoint and preserves later and staged changes", async () => {
+    const sessions = join(dir, "simplify-sessions");
+    const staged = join(dir, "partially-staged.txt");
+    const later = join(dir, "edited-later.txt");
+    const created = join(dir, "created-by-simplify.txt");
+    await writeFile(staged, "staged\r\n");
+    await git("add", "partially-staged.txt");
+    const indexBefore = (await git("ls-files", "--stage")).stdout;
+    const original = Buffer.from("\uFEFFunstaged\r\n");
+    await writeFile(staged, original);
+    await writeFile(later, "original\n");
+    const startingAt = requests.length;
+    const stdout = await cli("simplify", "json", ["--session-dir", sessions], "/simplify");
+    const events = stdout.trim().split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    const writes = events.filter(event => event.type === "tool_execution_end");
+    assert.deepEqual(writes.map(event => [event.toolName, event.isError]), [
+      ["pi_simplify_edit", false], ["pi_simplify_edit", false], ["pi_simplify_write", false],
+      ["pi_simplify_write", false], ["pi_simplify_write", false],
+    ]);
+    assert.ok(requests.slice(startingAt).every(({ available }) => !available.includes("edit") && !available.includes("write")));
+    assert.equal(await readFile(staged, "utf8"), "\uFEFFsimplified twice\r\n");
+    assert.equal(await readFile(created, "utf8"), "simplified 0\n");
+    const [session] = (await readdir(sessions)).filter(name => name.endsWith(".jsonl"));
+    const sessionPath = join(sessions, session);
+    const restrictedSession = join(sessions, "restricted-resume.jsonl");
+    await writeFile(restrictedSession, await readFile(sessionPath));
+    const first = requests.length;
+    await cli("simplify", "json", ["--session", sessionPath], "Continue normally.");
+    const normal = requests[first];
+    assert.match(JSON.stringify(normal?.messages.filter(message => message.role === "user").at(-1)), /Continue normally\./);
+    assert.ok(normal?.available.includes("edit"));
+    assert.ok(normal?.available.includes("write"));
+    assert.ok(!normal?.available.some(tool => tool.startsWith("pi_simplify_")));
+
+    const restricted = requests.length;
+    await cli("simplify", "json", ["--session", restrictedSession, "--tools", "-edit"], "Continue with writing only.");
+    assert.ok(requests[restricted]?.available.includes("write"));
+    assert.ok(!requests[restricted]?.available.includes("edit"));
+    assert.ok(!requests[restricted]?.available.some(tool => tool.startsWith("pi_simplify_")));
+    await writeFile(later, "simplified 1\n");
+
+    const rpc = exec("pi", ["--mode", "rpc", ...baseArgs.filter(arg => arg !== "--no-session"),
+      "--model", "simplify", "--session", sessionPath], { cwd: dir, env, timeout: 30000 });
+    rpc.child.stdin.write(JSON.stringify({ id: "undo", type: "prompt", message: "/rewind" }) + "\n");
+    let preview;
+    let summary;
+    for await (const line of createInterface({ input: rpc.child.stdout })) {
+      const event = JSON.parse(line);
+      if (event.type === "extension_ui_request" && event.method === "confirm") {
+        preview = event.message;
+        rpc.child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: event.id, confirmed: true }) + "\n");
+      }
+      if (event.type === "extension_ui_request" && event.method === "notify") summary = event.message;
+      if (event.type === "response" && event.id === "undo") rpc.child.stdin.end();
+    }
+    await rpc;
+    assert.match(preview, /partially-staged\.txt/);
+    assert.match(summary, /Restored 2 of 3 checkpointed files/);
+    assert.match(summary, /edited-later\.txt.*changed/);
+    assert.deepEqual(await readFile(staged), original);
+    assert.equal((await git("ls-files", "--stage")).stdout, indexBefore);
+    assert.equal(await readFile(later, "utf8"), "simplified 1\n");
+    await assert.rejects(readFile(created), { code: "ENOENT" });
   });
 });

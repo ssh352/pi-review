@@ -14,6 +14,7 @@ import { forkReport, formatFindings } from "./src/parse.js";
 import { cellFor, reviewLimit } from "./src/cells.js";
 import { MAX_FINDINGS, reportedFindings, reportParameters } from "./src/schema.js";
 import { nativeDelegation } from "./src/delegation.js";
+import { checkpointInstructions, registerRewind } from "./src/rewind.js";
 
 const fixInstruction = "Apply the actionable findings to the working tree. Check each finding against the current files, preserve intended behavior, and keep edits within the reviewed scope. Skip stale, incorrect or out-of-scope suggestions. Check the edits and summarize what you fixed or skipped. Leave commits and pushes to the user.";
 function commentInstruction(host, target) {
@@ -70,7 +71,9 @@ function retryFor(pi, text) {
 
 export default function register(pi) {
   const dispatch = foregroundDispatch(pi);
+  const rewind = registerRewind(pi);
   const pendingReviews = new Map();
+  const pendingSimplifies = new Set();
   const deferredInputs = [];
   let sessionShutdown = new AbortController();
   let borrowedEffort;
@@ -91,6 +94,10 @@ export default function register(pi) {
     borrowedEffort = undefined;
   }
   pi.on("before_agent_start", async (event, ctx) => {
+    if (pendingSimplifies.delete(event.prompt)) {
+      rewind.start(ctx);
+      return;
+    }
     const review = pendingReviews.get(event.prompt);
     if (!review) return;
     pendingReviews.delete(event.prompt);
@@ -167,6 +174,9 @@ export default function register(pi) {
       .map(entry => ({ type: "context_edit", targetId: entry.sourceEntry.id, replacement: null })) };
   });
   pi.on("tool_call", event => {
+    if (rewind.running && (event.toolName === "edit" || event.toolName === "write")) {
+      return { block: true, reason: "Use the checkpointed file tools for /simplify." };
+    }
     if (!nativeChildModel || event.toolName !== "subagent") return;
     const args = event.input;
     if (args.action) return;
@@ -188,24 +198,30 @@ export default function register(pi) {
     // child, including launches computed inside a file or reply-block script.
     if (args.workflow || args.options?.script) args.model = nativeChildModel.qualified;
   });
-  pi.on("session_shutdown", () => {
+  pi.on("session_start", rewind.recoverTools);
+  pi.on("session_tree", rewind.recoverTools);
+  pi.on("session_shutdown", async () => {
     sessionShutdown.abort();
     sessionShutdown = new AbortController();
     pendingReviews.clear();
+    pendingSimplifies.clear();
     deferredInputs.length = 0;
+    await rewind.stop();
     restoreEffort();
   });
-  pi.on("agent_settled", event => {
+  pi.on("agent_settled", async (event, ctx) => {
+    await rewind.stop(ctx);
     restoreEffort();
-    const inputs = deferredInputs.splice(0);
-    if (!event.aborted) for (const input of inputs) pi.sendUserMessage(input, { expandPromptTemplates: true });
+    if (event.aborted) deferredInputs.length = 0;
+    const input = deferredInputs.shift();
+    if (input) pi.sendUserMessage(input, { expandPromptTemplates: true });
   });
 
   pi.on("input", async (event, ctx) => {
     const match = /^\/(code-review|review|simplify)(?:\s+([\s\S]*))?$/.exec(event.text.trim());
     // A fork has its own conversation. Give input received during it a real
-    // session turn, and start a review queued during another run after it settles.
-    if (event.streamingBehavior && (dispatch.running || isolatedReview || (match && match[1] !== "simplify"))) {
+    // session turn. Keep simplify and its checkpoint scoped to one run.
+    if (event.streamingBehavior && (dispatch.running || isolatedReview || rewind.running || match)) {
       deferredInputs.push([{ type: "text", text: event.text }, ...(event.images ?? [])]);
       if (ctx.hasUI) ctx.ui.notify("Queued for the next turn.", "info");
       return { action: "handled" };
@@ -214,7 +230,9 @@ export default function register(pi) {
     const raw = match[2] || "";
     if (match[1] === "simplify") {
       const subagents = pi.getActiveTools().includes("subagent");
-      return { action: "transform", text: simplifyReview(raw.trim(), subagents) };
+      const text = simplifyReview(raw.trim(), subagents) + "\n" + checkpointInstructions;
+      pendingSimplifies.add(text);
+      return { action: "transform", text };
     }
     let options;
     try {
@@ -319,6 +337,7 @@ export default function register(pi) {
 
   pi.registerTool({
     name: "pi_review_changes", label: "Review changes",
+    prepareLoadout: rewind.prepareLoadout,
     description: "Review a Git diff using the current Pi model. Effort runs from low (one pass) to max (fan-out, verify, sweep); the effort table picks the cell. Simplify finds behavior-preserving cleanups. All worker agents are read-only.",
     parameters: Type.Object({
       operation: Type.Union([Type.Literal("review"), Type.Literal("simplify")]),
