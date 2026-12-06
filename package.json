@@ -1,6 +1,6 @@
 {
   "name": "@ssh352/pi-review",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Code review and behavior-preserving cleanup commands for the Pi coding agent.",
   "type": "module",
   "keywords": [
