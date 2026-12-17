@@ -120,6 +120,32 @@ function fakeAsk({ fail = [], findings = 1, sweep = 0, prompts = [] } = {}) {
   };
 }
 
+test("a text report can combine more than 32 findings from independent finders", async () => {
+  const result = await runWorkflow({ operation: "review", effort: "max", limit: "all" }, fakeAsk({ findings: 4 }));
+  assert.equal(result.findings.length, 40);
+  assert.deepEqual(result.coverage.failedStages, []);
+});
+
+test("four busy cleanup reviewers leave 16 slots in each verification batch", async () => {
+  const sessionId = "shared-review";
+  const release = Promise.withResolvers();
+  const cleanup = runWorkflow({ operation: "simplify", sessionId }, () => release.promise);
+  try {
+    const ask = fakeAsk({ findings: 4 });
+    const result = await runWorkflow({ operation: "review", effort: "max", limit: "all", sessionId }, async (stage, ...args) => {
+      if (stage.startsWith("Verify:")) await new Promise(resolve => setImmediate(resolve));
+      return ask(stage, ...args);
+    });
+    assert.equal(result.findings.filter(item => item.verdict === "confirmed").length, 32);
+    assert.equal(result.findings.filter(item => item.verdict === "plausible").length, 8);
+    assert.equal(result.coverage.failedStages.length, 8);
+    for (const stage of result.coverage.failedStages) assert.match(stage, /^Verify: .*Concurrent subagent limit reached/);
+  } finally {
+    release.resolve([]);
+    await cleanup;
+  }
+});
+
 test("one failed finder keeps the other angles' findings", async () => {
   const result = await runWorkflow({ operation: "review", effort: "max", limit: 15 }, fakeAsk({ fail: ["Finder: language pitfalls"] }));
   assert.equal(result.findings.length, 9, "findings survive a failed stage");
@@ -265,6 +291,21 @@ test("simplify returns cleanup findings and honours the limit", async () => {
   assert.equal(result.coverage.failedStages.length, 0);
 });
 
+test("simplify asks all four reviewers for every cleanup finding", async () => {
+  const prompts = [];
+  const result = await runWorkflow({ operation: "simplify", limit: "all" }, fakeAsk({ findings: 33, prompts }));
+  assert.equal(result.findings.length, 4 * 33);
+  const dedup = prompts.find(({ stage }) => stage === "Deduplicate");
+  assert.doesNotMatch(dedup.prompt, /Correctness bugs always outrank|output cap/);
+  const finders = prompts.filter(({ stage }) => stage.startsWith("Finder: "));
+  assert.equal(finders.length, 4);
+  for (const { prompt } of finders) {
+    assert.match(prompt, /Do not look for correctness bugs/);
+    assert.match(prompt, /every cleanup finding/);
+    assert.doesNotMatch(prompt, /at most \d+ entries/);
+  }
+});
+
 test("a user cancellation is not reported as a degraded review", async () => {
   let aborted = false;
   const ask = async stage => {
@@ -346,20 +387,19 @@ test("the candidate-rules paragraph appears exactly where upstream has it", () =
   assert.doesNotMatch(foregroundReview("max", 15, { subagents: true, typed: true }), present, "max");
 });
 
-// /simplify is upstream `dr` / `cr` (chunk-00828.js:4183, :4213).
-test("/simplify carries upstream's recipe in both modes", () => {
+test("/simplify requests built-in cleanup reviewers or works inline", () => {
   const fanout = simplifyReview("src/app.js", true);
-  assert.match(fanout, /^Review target: `src\/app\.js`\n\n`\/simplify → 4 cleanup agents in parallel → apply the fixes`/);
-  assert.match(fanout, /You are improving the quality of the changed code, not hunting for bugs\./);
-  assert.match(fanout, /Launch \*\*4 independent review agents\*\* via the subagent tool, all in a\nsingle message so they run concurrently\./);
-  assert.match(fanout, /Each returns its findings with `file`, `line`, a\none-line `summary`, and the concrete cost \(what is duplicated, wasted, or\nharder to maintain\)\./);
-  assert.match(fanout, /Skip any finding whose\nfix would change intended behavior, require changes well outside the reviewed\ndiff, or that you judge to be a false positive — note the skip rather than\narguing with it\./);
-  assert.doesNotMatch(fanout, /subagent tool unavailable/);
+  assert.match(fanout, /4 cleanup agents in parallel/);
+  assert.ok(fanout.includes(JSON.stringify({ operation: "simplify", target: "src/app.js", limit: "all" })));
+  assert.match(fanout, /Skip false positives/);
+  assert.match(fanout, /Do not look for correctness bugs/);
+  assert.match(fanout, /confirm the code was already clean/);
+  assert.doesNotMatch(fanout, /subagent/);
 
   const inline = simplifyReview("", false);
   assert.match(inline, /single-pass inline cleanup/);
   assert.match(inline, /do not skip an angle for lack of fan-out/);
-  assert.match(inline, /State clearly in your summary that this was a single-pass\nreview done without the subagent tool, not the full 4-agent\nfan-out/);
+  assert.match(inline, /State clearly in your summary that this was a single-pass\nreview done without parallel reviewers, not the full 4-agent\nfan-out/);
   assert.doesNotMatch(inline, /Launch \*\*4 independent review agents\*\*/);
 });
 

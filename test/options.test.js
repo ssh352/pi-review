@@ -62,10 +62,7 @@ test("reviewSettings leaves the limit to the selected cell", async () => {
   assert.equal((await reviewSettings(dir, parseReview(""))).effort, "medium");
 });
 
-// Pi clamps at the provider boundary (pi-ai clampThinkingLevel) while the recipe
-// and the reviewer transcript keep the requested level, so the mismatch is
-// reported rather than silently paid for.
-test("an effort the model cannot think at is reported, not rewritten", () => {
+test("inherited effort notices describe the provider fallback", () => {
   const sparse = { reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" } };
   assert.equal(thinkingNotice(sparse, "high"), undefined);
   assert.match(thinkingNotice(sparse, "medium"), /does not support medium thinking.*runs at high/);

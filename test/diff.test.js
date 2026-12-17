@@ -1,33 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { DIFF_PAGE_SIZE, diffPage, finderBudget, reviewDiff, reviewHost, reviewTarget } from "../src/diff.js";
-import { childEvidence } from "../src/review-evidence.js";
 
 const exec = promisify(execFile);
 
-test("fresh reviewers receive the captured attachments and staged scope", async () => {
-  const large = "captured attachment\n".repeat(2500);
-  const scope = { target: "notes", staged: true, patch: "+staged-only", attachments: [
-    { type: "text", text: large }, { type: "image", mimeType: "image/png", data: Buffer.from([137, 80, 78, 71]).toString("base64") },
-  ] };
-  const evidence = await childEvidence(scope, true);
-  const paths = [...evidence.text.matchAll(/("[^"\n]+")/g)].map(match => JSON.parse(match[1]));
-  try {
-    assert.match(evidence.text, /captured Git index/);
-    assert.match(evidence.text, /\+staged-only/);
-    assert.equal(paths.length, 2);
-    assert.equal(await readFile(paths[0], "utf8"), large);
-    assert.deepEqual(await readFile(paths[1]), Buffer.from([137, 80, 78, 71]));
-    assert.equal((await stat(paths[0])).mode & 0o077, 0);
-  } finally {
-    await evidence.dispose();
+test("Pi clipboard paths can accompany the default diff without reinterpreting ordinary image targets", async () => {
+  const name = "pi-clipboard-ab123456-0000-4aaa-b000-123456789abc.png";
+  const image = join(tmpdir(), name);
+  assert.deepEqual(await reviewTarget(process.cwd(), image), {
+    target: "", attachments: [{ mention: image, args: { path: image } }],
+  });
+  for (const target of [name, join(tmpdir(), "ordinary.png"), "src/shot.png"]) {
+    assert.deepEqual(await reviewTarget(process.cwd(), target), { target, attachments: [] });
   }
-  for (const file of paths) await assert.rejects(stat(file), { code: "ENOENT" });
 });
 
 test("a named untracked file reaches the patch without changing the index", async t => {
@@ -86,6 +76,17 @@ test("explicit staged review reads the index when the working copy matches HEAD"
   assert.equal((await reviewDiff(dir, "code.txt")).patch, "");
   assert.match((await reviewDiff(dir, "staged changes to code.txt")).patch, /\+indexed change/);
   assert.match((await reviewDiff(dir, "", undefined, { staged: true })).patch, /\+indexed change/);
+  await writeFile(join(dir, "a b.js"), "staged file\n");
+  await git("add", "a b.js");
+  await writeFile(join(dir, "a b.js"), "unstaged edit\n");
+  for (const prefix of ["--staged", "--cached", "staged changes to"]) {
+    const result = await reviewDiff(dir, prefix + " `a b.js`");
+    assert.equal(result.target, "a b.js");
+    assert.match(result.patch, /\+staged file/);
+    assert.doesNotMatch(result.patch, /indexed change|unstaged edit/);
+    await assert.rejects(reviewDiff(dir, prefix + " ``"), /Empty backtick-quoted staged path/);
+  }
+  assert.match((await reviewDiff(dir, "--staged")).patch, /indexed change/);
   assert.deepEqual(await reviewDiff(dir, "main", undefined, { allowUnresolved: true }), { target: "main", branch: "main" });
 });
 

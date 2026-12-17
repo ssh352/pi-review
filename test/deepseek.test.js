@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -64,6 +64,7 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
       return res.end(JSON.stringify({ error: { message: step.message ?? "Temporarily unavailable" } }));
     }
     if (step === "length") return respond(res, number, '[{"file":"review.txt",', true);
+    if (step === "report") return respond(res, number, report);
     if (step === "read") return respond(res, number, [call("read", { path: "review.txt" })]);
     let reply = report;
     if (/Target: (?:@review\.txt|review\.txt nested\/check\.txt)\n/.test(user) && tools.includes("read_review_diff")) {
@@ -146,7 +147,7 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
   });
   await mkdir(agentDir);
   const provider = { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", api: "openai-responses", apiKey: "fixture",
-    models: [{ id: model, reasoning: true, contextWindow: 128000, maxTokens: 2048,
+    models: [{ id: model, input: ["text", "image"], reasoning: true, contextWindow: 128000, maxTokens: 2048,
       thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" } }] };
   await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { fixture: provider } }));
   await writeFile(join(agentDir, "settings.json"), JSON.stringify({ retry: { maxRetries: 2, baseDelayMs: 1 } }));
@@ -199,7 +200,7 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
     return { requests, events, stdout, stderr };
   }
   for (const effort of ["high", "max"]) await t.test("a 503 after a read retries only the failed " + effort + " request", async () => {
-    recoverySteps = ["read", "503"];
+    recoverySteps = ["read", "503", "report"];
     const { requests, events } = await review(effort, "read,pi_review_changes");
     assert.equal(requests.length, 3);
     assert.deepEqual(requests[1].body, requests[2].body);
@@ -268,6 +269,29 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
     const input = JSON.stringify(requests[0].body.input);
     assert.match(input, /ATTACHED_EVIDENCE/);
     assert.doesNotMatch(input, /EARLIER_CONTENT/);
+    if (tools.includes("pi_review_changes")) {
+      const children = requests.filter(r => r.user.startsWith("[fixture "));
+      assert.ok(children.length > 0);
+      for (const child of children) assert.doesNotMatch(JSON.stringify(child.body.input), /ATTACHED_EVIDENCE/);
+    }
+  });
+  await t.test("pasted image blocks and Pi clipboard paths reach only the lead", async t => {
+    const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const clipboard = join(tmpdir(), "pi-clipboard-" + randomUUID() + ".png");
+    await writeFile(clipboard, Buffer.from(data, "base64"));
+    t.after(() => rm(clipboard, { force: true }));
+    const paste = join(dir, "paste.js");
+    await writeFile(paste, `export default pi => pi.on("input", event => ({
+      action: "transform", text: event.text, images: [{ type: "image", mimeType: "image/png", data: "${data}" }]
+    }));`);
+    const { requests } = await review("max", "read,pi_review_changes", paste, "/review max review.txt " + clipboard);
+    const images = request => request.body.input.flatMap(m => m.content ?? []).filter(p => p.type === "input_image");
+    assert.match(requests[0].user, /Target: review\.txt\n/);
+    assert.match(requests[0].user, /\+enabled=false/);
+    assert.equal(images(requests[0]).length, 2);
+    const children = requests.filter(r => r.user.startsWith("[fixture "));
+    assert.ok(children.length > 0);
+    for (const child of children) assert.equal(images(child).length, 0);
   });
   await t.test("quoted review target and companion directory both reach the fork", async () => {
     await writeFile(join(dir, "Source File.txt"), "UNTRACKED_PRIMARY_EVIDENCE\n");
@@ -280,7 +304,7 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
     assert.doesNotMatch(requests[0].user, /DIRECTORY_FILE_CONTENT/);
   });
   for (const effort of ["high", "max"]) await t.test("a truncated " + effort + " review resumes in the same context", async () => {
-    recoverySteps = ["length"];
+    recoverySteps = ["length", "report"];
     const { requests, events } = await review(effort, "read,pi_review_changes");
     assert.equal(requests.length, 2);
     assert.deepEqual(requests[0].tools, requests[1].tools);
@@ -352,13 +376,26 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
     const message = events.find(e => e.type === "message_end" && e.message.toolName === "pi_review_changes").message;
     assert.equal(message.usage.totalTokens, requests.length * 15);
   });
-  await t.test("max falls back to ten inline angles without the subagent tool", async () => {
-    const { requests } = await review("max", "bash,read,pi_review_changes");
-    assert.equal(requests.length, 1);
-    const recipe = requests[0].user;
-    assert.match(recipe, /Work through \*\*10 angles\*\* yourself, in sequence/);
-    assert.match(recipe, /single-pass review done without\s+the subagent tool/);
-    assert.match(recipe, /Take one more pass yourself/);
+  await t.test("standalone max runs ten isolated finders, verification and a fresh sweep", async () => {
+    peak = 0;
+    const { requests, events } = await review("max", "read,pi_review_changes", []);
+    assert.match(requests[0].user, /10 independent finder angles/);
+    assert.match(requests[0].user, /one more finder.*fresh reviewer/);
+    const children = requests.filter(r => r.user.startsWith("[fixture "));
+    assert.equal(peak, 10);
+    assert.equal(children.length, 12);
+    assert.equal(new Set(children.slice(0, 10).map(r => r.user)).size, 10);
+    assert.match(children[10].user, /^\[fixture verifier\]/);
+    assert.match(children[11].user, /^\[fixture sweep\]/);
+    for (const child of children) {
+      assert.deepEqual(child.tools.sort(), ["read", "read_review_diff"]);
+      assert.match(child.user, /\+enabled=false/);
+      assert.equal(child.user.match(/\[fixture /g).length, 1);
+      assert.doesNotMatch(child.user, /10 independent finder angles/);
+    }
+    const result = events.find(e => e.type === "tool_execution_end" && e.toolName === "pi_review_changes").result;
+    assert.deepEqual(result.details.findings, [finding]);
+    assert.equal(result.usage.totalTokens, requests.length * 15);
   });
   await t.test("a fork can read both rule files at user, root and changed-file scopes", async () => {
     const { requests } = await review("high", "read,pi_review_changes", subagent, "/review high nested/check.txt");
@@ -415,24 +452,11 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
         JSON.stringify(results.at(-1).result.content).slice(0, 1200));
     }
   });
-  await t.test("the default max review delegates fresh read-only children through the pi-subagents manager", async t => {
-    const installed = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "npm/node_modules/pi-subagents/index.js");
-    try { await access(installed); } catch { return t.skip("optional pi-subagents plugin is not installed"); }
-    const observer = join(dir, "observe-native-review.js");
-    const log = join(dir, "delegations.jsonl");
-    const deny = join(dir, "deny-reviewer");
-    const ceiling = createRequire(installed).resolve("pi-subagents/capability-ceiling");
-    await writeFile(observer, `import { appendFileSync, existsSync } from "node:fs";
-import { registerSubagentCapabilityCeiling } from ${JSON.stringify(ceiling)};
+  await t.test("cancelling a standalone review stops the active finders", async () => {
+    const observer = join(dir, "cancel-review.js");
+    await writeFile(observer, `import { existsSync } from "node:fs";
 export default function observe(pi) {
-  for (const event of ["request", "started", "response", "cancel"]) {
-    pi.events.on("prompt-template:subagent:" + event, data =>
-      appendFileSync(${JSON.stringify(log)}, JSON.stringify({ event, ...data }) + "\\n"));
-  }
   pi.on("session_start", (_event, ctx) => {
-    if (existsSync(${JSON.stringify(deny)})) registerSubagentCapabilityCeiling({
-      sessionId: ctx.sessionManager.getSessionId(), source: "test-deny-reviewer", ceiling: { allowedAgents: [] },
-    });
     const timer = setInterval(() => {
       if (existsSync(${JSON.stringify(cancelFile)})) {
         clearInterval(timer);
@@ -442,99 +466,9 @@ export default function observe(pi) {
     timer.unref();
   });
 }`);
-    const readTrace = async () => (await readFile(log, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
-    const tools = "read,bash,edit,write,pi_review_changes,subagent";
-    await writeFile(join(agentDir, "agents/reviewer.md"), [
-      "---", "name: reviewer", "description: Review fixture", "tools: read,bash,edit,write", "systemPromptMode: replace", "---",
-      "This is the wide-tools reviewer fixture. Report your assigned finding.",
-    ].join("\n"));
-    peak = 0;
-    await writeFile(log, "");
-    const { requests, events } = await review("max", tools, [installed, observer], "/review max --fix review.txt");
-    const trace = await readTrace();
-    const launches = trace.filter(entry => entry.event === "request");
-    assert.equal(launches.length, 12);
-    assert.equal(new Set(launches.map(entry => entry.ownerRunId)).size, 1);
-    assert.equal(new Set(launches.map(entry => entry.nodeId)).size, 12);
-    assert.equal(new Set(launches.map(entry => entry.requestId)).size, 12);
-    for (const launch of launches) {
-      assert.equal(launch.agent, "reviewer");
-      assert.equal(launch.context, "fresh");
-      assert.equal(launch.model, "fixture/" + model);
-      assert.equal(launch.thinking, "max");
-      const matches = trace.filter(entry => entry.requestId === launch.requestId && entry.ownerRunId === launch.ownerRunId && entry.nodeId === launch.nodeId);
-      assert.equal(matches.filter(entry => entry.event === "started").length, 1);
-      const responses = matches.filter(entry => entry.event === "response");
-      assert.equal(responses.length, 1);
-      assert.equal(responses[0].status, "completed", responses[0].error);
-      assert.ok(responses[0].runId);
-    }
-    assert.ok(peak > 1, "finder provider requests overlap");
-    assert.ok(requests[0].tools.includes("subagent") && requests[0].tools.includes("write") && requests[0].tools.includes("edit"));
-    const children = requests.filter(request => !request.tools.includes("subagent") && request.user.includes("[fixture "));
-    assert.equal(children.length, 12);
-    const assignments = children.map(child => {
-      assert.doesNotMatch(child.user, /10 independent finder angles/);
-      assert.match(child.user, /\+enabled=false/);
-      assert.match(JSON.stringify(child.body), /wide-tools reviewer fixture/);
-      assert.ok(child.tools.includes("read"));
-      assert.ok(!child.tools.some(name => ["edit", "write", "bash", "subagent"].includes(name)));
-      return child.user.match(/\[fixture ([^\]]+)\]/)[1];
-    });
-    assert.deepEqual(assignments.slice(0, 10).sort(), Array.from({ length: 10 }, (_, i) => "finder " + (i + 1)).sort());
-    assert.deepEqual(assignments.slice(10), ["verifier", "sweep"]);
-    const reviewResult = events.find(event => event.type === "tool_execution_end" && event.toolName === "pi_review_changes").result;
-    assert.deepEqual(reviewResult.details.findings, [finding]);
-    assert.equal(reviewResult.usage.totalTokens, requests.length * 15);
-
-    const configDir = join(agentDir, "extensions/subagent");
-    await mkdir(configDir, { recursive: true });
-    const config = join(configDir, "config.json");
-    await writeFile(config, JSON.stringify({ maxSubagentSpawnsPerSession: 2 }));
-    await writeFile(log, "");
-    const capped = await review("max", tools, [installed, observer]);
-    const cappedTrace = await readTrace();
-    const finderIds = new Set(cappedTrace.filter(entry => entry.event === "request" && /\[fixture finder \d+\]/.test(entry.task))
-      .map(entry => entry.requestId));
-    assert.equal(finderIds.size, 10);
-    const terminals = cappedTrace.filter(entry => entry.event === "response");
-    assert.equal(terminals.filter(entry => finderIds.has(entry.requestId) && entry.status === "completed").length, 2);
-    const refused = terminals.filter(entry => entry.status === "failed");
-    assert.equal(refused.filter(entry => finderIds.has(entry.requestId)).length, 8);
-    const verifier = cappedTrace.find(entry => entry.event === "request" && entry.task.includes("[fixture verifier]"));
-    assert.ok(verifier && refused.some(entry => entry.requestId === verifier.requestId), "completed finders still consume their session slots");
-    for (const entry of refused) assert.match(entry.error, /spawn limit reached.*2\/2 used/i);
-    const cappedChildren = capped.requests.filter(request => !request.tools.includes("subagent"));
-    assert.equal(cappedChildren.length, 2);
-    assert.ok(cappedChildren.every(request => /\[fixture finder \d+\]/.test(request.user)));
-    assert.match(JSON.stringify(capped.requests.at(-1).body.input), /2\/2 used/);
-    await rm(config);
-
-    await writeFile(log, "");
-    await writeFile(deny, "");
-    const denied = await review("max", tools, [installed, observer]);
-    const refusals = (await readTrace()).filter(entry => entry.event === "response");
-    assert.equal(refusals.length, 10);
-    for (const response of refusals) {
-      assert.equal(response.status, "failed");
-      assert.match(response.error, /test-deny-reviewer/);
-    }
-    assert.ok(denied.requests.every(request => request.tools.includes("subagent")), "a refused child never reaches the provider");
-    assert.match(JSON.stringify(denied.requests.at(-1).body.input), /test-deny-reviewer/);
-    const deniedResult = denied.events.find(event => event.type === "tool_execution_end" && event.toolName === "pi_review_changes").result;
-    assert.equal(deniedResult.details.delegationErrors.length, 10);
-    assert.match(deniedResult.content[0].text, /10 failed reviewer attempts/);
-
-    await rm(deny);
-    await writeFile(log, "");
     cancelFinders = true;
-    const aborted = await review("max", tools, [installed, observer]);
-    const abortedTrace = await readTrace();
-    const abortedIds = abortedTrace.filter(entry => entry.event === "request").map(entry => entry.requestId).sort();
-    assert.equal(abortedIds.length, 10);
-    assert.deepEqual(abortedTrace.filter(entry => entry.event === "cancel").map(entry => entry.requestId).sort(), abortedIds);
-    assert.deepEqual(abortedTrace.filter(entry => entry.event === "response" && entry.status === "cancelled")
-      .map(entry => entry.requestId).sort(), abortedIds);
+    const aborted = await review("max", "read,pi_review_changes", observer);
+    assert.ok(aborted.requests.some(request => request.user.startsWith("[fixture finder")));
     assert.ok(aborted.requests.every(request => !/\[fixture (verifier|sweep)\]/.test(request.user)));
     assert.equal(active, 0);
   });

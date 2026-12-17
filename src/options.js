@@ -131,11 +131,8 @@ export async function reviewSettings(dir, parsed, sessionEffort, { persist = tru
   return { ...parsed, effort, limit, requestedLimit, reusedLimit: parsed.limit === undefined && limit !== undefined, notices };
 }
 
-// Pi clamps a level the concrete model cannot honour when the request is built
-// (pi-ai clampThinkingLevel), and src/worker.js still records the requested
-// level in the reviewer transcript, so without a notice the recipe buys
-// reasoning the wire never carries. Report it; never rewrite the effort, since
-// the cell's angles and caps are worth having at any thinking level.
+// For inherited effort, describe Pi's provider-side fallback without
+// changing the review recipe. Explicit requests skip this notice.
 export function thinkingNotice(model, effort) {
   if (!model || !effort || getSupportedThinkingLevels(model).includes(effort)) return undefined;
   if (!model.reasoning) return "This model has no reasoning, so this " + effort + "-effort review runs without thinking.";

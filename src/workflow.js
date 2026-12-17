@@ -77,9 +77,10 @@
 // model context instead of as separate stages.
 
 import { cellFor } from "./cells.js";
+import { MAX_CONCURRENT_SUBAGENTS, runSubagent } from "./subagents.js";
 import { findingsFrom, groupsFrom, verdictFrom } from "./parse.js";
 // Output cap, from upstream `Pe = 32` (chunk-00828.js:2214).
-import { MAX_FINDINGS } from "./schema.js";
+import { cleanupReportParameters, MAX_FINDINGS, reportParameters } from "./schema.js";
 
 export { MAX_FINDINGS };
 
@@ -172,10 +173,15 @@ dominant cause of misses.`;
 const candidateRulesInline = `Pass every candidate with a nameable failure scenario through — finders that
 silently drop half-believed candidates are the dominant cause of misses.`;
 
-// dr / cr: the finding shape each cleanup agent returns (upstream /simplify).
-const cleanupReturn = `Each returns its findings with \`file\`, \`line\`, a
-one-line \`summary\`, and the concrete cost (what is duplicated, wasted, or
-harder to maintain).`;
+// dr / cr: cleanup scope and the finding shape for /simplify.
+const cleanupScope = "Do not look for correctness bugs — that is what `/code-review` is for.";
+const cleanupIntro = `You are improving the quality of the changed code, not hunting for bugs. Review
+it for reuse, simplification, efficiency, and altitude issues, then fix what you
+find. ${cleanupScope}`;
+const cleanupReturn = `Call the report_findings tool once with every cleanup finding in
+\`{findings: [...]}\`. Include \`file\`, \`line\`, a one-line \`summary\`, and the concrete
+cost (what is duplicated, wasted, or harder to maintain) in \`failure_scenario\`.
+If there are no findings, report an empty array.`;
 
 // Qe / Fs / js: what the cells say when the delegation tool is missing.
 const Qe = `If the subagent tool is not available in your current tool set, do not error — perform each angle (and each verification) yourself, sequentially, in this context.`;
@@ -383,7 +389,7 @@ function candidate(finding, angle) {
 
 function finalFindings(candidates, limit) {
   return candidates.toSorted((a, b) => (a.rank ?? 1) - (b.rank ?? 1))
-    .slice(0, statedOf(limit)).map(item => item.finding);
+    .slice(0, limit === "all" ? undefined : limit).map(item => item.finding);
 }
 
 function singleContextFindings(findings, limit) {
@@ -401,7 +407,9 @@ const statedOf = limit => limit === "all" ? MAX_FINDINGS : Math.min(limit, MAX_F
 // ---- stages -----------------------------------------------------------------
 
 const acceptFindings = value => findingsFrom(value);
-acceptFindings.report = true;
+acceptFindings.reportParameters = reportParameters;
+const acceptCleanup = value => findingsFrom(value, Infinity);
+acceptCleanup.reportParameters = cleanupReportParameters;
 
 // The lead-ins, verbatim from the cells that use them.
 const leadInHigh = `You are reviewing for **recall** at high effort: catch every real bug a careful
@@ -590,8 +598,7 @@ ${sweepText}
 ${output(stated)}${js}`;
 }
 
-// The normal slash command gives Pi's foreground agent the whole recipe.
-// Native tool calls then appear in the transcript as the review runs.
+// The review lead gets the same recipe in the foreground and background.
 export function foregroundReview(cell, limit, { subagents, typed, captured = false, gather }) {
   const plan = planFor(cell);
   const scope = gather ?? (captured ? phase0 : gatherGitDiff);
@@ -689,20 +696,21 @@ function makeAttempt(isAborted) {
 async function parallel(items, action, attempt) {
   const values = new Array(items.length);
   const failures = [];
-  let next = 0;
-  const run = async () => {
-    while (next < items.length) {
-      const index = next++;
-      const result = await attempt(() => action(items[index], index));
+  // Finish each planned batch before launching the next. Otherwise a single
+  // refusal can race through all remaining candidates while valid checks run.
+  for (let start = 0; start < items.length; start += MAX_CONCURRENT_SUBAGENTS) {
+    const batch = items.slice(start, start + MAX_CONCURRENT_SUBAGENTS);
+    await Promise.all(batch.map(async (item, offset) => {
+      const index = start + offset;
+      const result = await attempt(() => action(item, index));
       if (result.ok) values[index] = result.value;
       else failures.push({ index, reason: result.reason, text: result.text });
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(10, items.length) }, run));
+    }));
+  }
   return { values, failures };
 }
 
-async function deduplicate(items, ask, coverage, attempt) {
+async function deduplicate(items, ask, coverage, attempt, { cleanup = false } = {}) {
   if (items.length < 2) return items;
   // Unlike an angle finder, the sweep can discover any kind of issue. Resolve
   // a specific sweep slug in the existing dedup pass before enforcing the cap.
@@ -712,10 +720,11 @@ async function deduplicate(items, ask, coverage, attempt) {
       unresolved.join(", ") + ". Use one of " + Object.keys(CATEGORY_RANK).join(", ") + "."
     : "Return a JSON array of groups of zero-based indices.";
   // Xt's dedup rule for the 3-state cells.
-  const rule = "Dedup candidates that point at the same line/mechanism, keeping the one with the most concrete failure scenario.";
-  const prompt = rule + " " + format +
-    // Upstream's ordering clause (`le`), reused rather than restated.
-    " Order groups most severe first. " + outranks + " Cover each index exactly once. Put the best-supported description first in each group.\n" +
+  const rule = "Dedup candidates that point at the same line/mechanism, keeping the one with the most concrete " +
+    (cleanup ? "cost." : "failure scenario.");
+  const ordering = cleanup ? "Keep every distinct cleanup finding." : "Order groups most severe first. " + outranks;
+  const prompt = rule + " " + format + " " + ordering +
+    " Cover each index exactly once. Put the best-supported description first in each group.\n" +
     JSON.stringify(items.map(item => item.finding));
   const result = await attempt(() => ask("Deduplicate", prompt, value => {
     const groups = groupsFrom(value, items.length);
@@ -737,12 +746,10 @@ async function deduplicate(items, ask, coverage, attempt) {
 }
 
 // Structured cleanup requests use the same four angles as /simplify.
-async function runSimplify({ limit }, ask, attempt, coverage) {
+async function runSimplify({ limit }, ask, delegate, attempt, coverage) {
   const batches = await parallel(simplifyAngles, item => {
-    // The child gets the diff and one angle, exactly as upstream's Launch
-    // paragraph hands them out; the shape sentence is upstream's `cleanupReturn`.
-    const prompt = [phase0, item.text, cleanupReturn, reportContract(8)];
-    return ask("Finder: " + item.name, prompt.join("\n\n"), acceptFindings);
+    const prompt = [phase0, cleanupScope, item.text, cleanupReturn];
+    return delegate("Finder: " + item.name, prompt.join("\n\n"), acceptCleanup);
   }, attempt);
   for (const failure of batches.failures) {
     coverage.failedStages.push("Finder: " + simplifyAngles[failure.index].name + " — " + failure.reason);
@@ -753,43 +760,34 @@ async function runSimplify({ limit }, ask, attempt, coverage) {
     coverage.narrative = batches.failures.map(failure => failure.text).filter(Boolean).join("\n\n").slice(0, 4000);
     return { findings: [], coverage };
   }
-  return { findings: finalFindings(await deduplicate(candidates, ask, coverage, attempt), limit), coverage };
+  const unique = await deduplicate(candidates, ask, coverage, attempt, { cleanup: true });
+  return { findings: finalFindings(unique, limit), coverage };
 }
 
 const cleanupAngleText = simplifyAngles.map(item => item.text).join("\n");
 
-// Upstream /simplify: `dr` (fan-out) and `cr` (single pass).
-const simplifyFanout = scope => `\`/simplify → 4 cleanup agents in parallel → apply the fixes\`
+// Let Pi apply the fixes in the session that owns the rewind checkpoint.
+const simplifyFanout = target => `\`/simplify → 4 cleanup agents in parallel → apply the fixes\`
 
-You are improving the quality of the changed code, not hunting for bugs. Review
-it for reuse, simplification, efficiency, and altitude issues, then fix what you
-find. Do not look for correctness bugs — that is what \`/code-review\` is for.
+${cleanupIntro}
 
-${scope}
-## Phase 1 — Review (4 cleanup agents in parallel)
+First call pi_review_changes once with
+${JSON.stringify({ operation: "simplify", target, limit: "all" })}
+This runs all four read-only reviewers and combines their findings.
+Do not launch additional reviewers. Check the returned findings against the
+current files before editing. Mention any incomplete review stages.
 
-Launch **4 independent review agents** via the subagent tool, all in a
-single message so they run concurrently. Pass each agent the diff and one of
-the four angles below. ${cleanupReturn}
-
-${cleanupAngleText}
-## Phase 2 — Apply the fixes
-
-Wait for all four agents to complete, dedup findings that point at the same
-line or mechanism, and fix each remaining one directly. Skip any finding whose
-fix would change intended behavior, require changes well outside the reviewed
-diff, or that you judge to be a false positive — note the skip rather than
-arguing with it. Finish with a brief summary of what was fixed and what was
-skipped (or confirm the code was already clean).
+Apply the behavior-preserving fixes. Skip false positives and changes that
+alter intended behavior or go well outside the reviewed diff. Summarize
+what you fixed and explain each skipped finding. If the review completed
+with no findings, confirm the code was already clean.
 `;
 
-const simplifyInline = scope => `\`/simplify → subagent tool unavailable → single-pass inline cleanup → apply the fixes\`
+const simplifyInline = scope => `\`/simplify → built-in review unavailable → single-pass inline cleanup → apply the fixes\`
 
-You are improving the quality of the changed code, not hunting for bugs. Review
-it for reuse, simplification, efficiency, and altitude issues, then fix what you
-find. Do not look for correctness bugs — that is what \`/code-review\` is for.
+${cleanupIntro}
 
-The subagent tool isn't available in this context, so the usual
+The built-in review tool isn't available in this context, so the usual
 4-agent fan-out can't run. Work through all four angles below yourself, in
 this same context, in one pass — do not skip an angle for lack of fan-out.
 
@@ -809,14 +807,14 @@ behavior, require changes well outside the reviewed diff, or that you judge to
 be a false positive — note the skip rather than arguing with it. Finish with a
 brief summary of what was fixed and what was skipped (or confirm the code was
 already clean). State clearly in your summary that this was a single-pass
-review done without the subagent tool, not the full 4-agent
+review done without parallel reviewers, not the full 4-agent
 fan-out, so whoever reads it isn't misled about what actually ran.
 `;
 
-export function simplifyReview(target, subagents, { captured = false } = {}) {
+export function simplifyReview(target, builtIn, { captured = false } = {}) {
   const scope = captured ? phase0 : gatherGitDiff;
-  const recipe = subagents ? simplifyFanout : simplifyInline;
-  return (target ? "Review target: \`" + target + "\`\n\n" : "") + recipe(scope);
+  if (builtIn) return simplifyFanout(target);
+  return (target ? "Review target: \`" + target + "\`\n\n" : "") + simplifyInline(scope);
 }
 
 // The single-context review a caller falls back to when it cannot run stages at
@@ -839,10 +837,11 @@ export function inlineContract(limit) {
   return jsonContract(statedOf(limit ?? MAX_FINDINGS));
 }
 
-export async function runWorkflow({ operation, effort, limit, cell }, ask, isAborted = () => false) {
+export async function runWorkflow({ operation, effort, limit, cell, sessionId = Symbol() }, ask, isAborted = () => false) {
   const attempt = makeAttempt(isAborted);
+  const delegate = (...args) => runSubagent(sessionId, () => ask(...args));
   const coverage = { failedStages: [], deduplicated: true, narrative: "" };
-  if (operation === "simplify") return runSimplify({ limit }, ask, attempt, coverage);
+  if (operation === "simplify") return runSimplify({ limit }, ask, delegate, attempt, coverage);
   const plan = planForEffort(cell, effort);
 
   // to: one stage, no fan-out, no verify.
@@ -868,7 +867,7 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   }
 
   const angles = plan.angles;
-  const batches = await parallel(angles, item => ask("Finder: " + item.name, finderPrompt(item, plan), acceptFindings), attempt);
+  const batches = await parallel(angles, item => delegate("Finder: " + item.name, finderPrompt(item, plan), acceptFindings), attempt);
   for (const failure of batches.failures) {
     coverage.failedStages.push("Finder: " + (angles[failure.index]?.name ?? failure.index) + " — " + failure.reason);
   }
@@ -880,7 +879,7 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   }
   const pool = await deduplicate(candidates, ask, coverage, attempt);
 
-  const verify = await parallel(pool, ({ finding }) => ask("Verify: " + finding.file + ":" + (finding.line ?? "?"), verifyPrompt(finding, plan), verdictFrom), attempt);
+  const verify = await parallel(pool, ({ finding }) => delegate("Verify: " + finding.file + ":" + (finding.line ?? "?"), verifyPrompt(finding, plan), verdictFrom), attempt);
   const verified = pool.map(({ finding, rank }, index) => {
     const vote = verify.values[index];
     if (!vote) {
@@ -895,7 +894,7 @@ export async function runWorkflow({ operation, effort, limit, cell }, ask, isAbo
   const kept = verified.filter(item => item.finding.verdict !== "refuted");
   if (!plan.sweep) return { findings: finalFindings(kept, limit), coverage };
 
-  const swept = await attempt(() => ask("Gap sweep", sweepPrompt(verified.map(item => item.finding)), acceptFindings));
+  const swept = await attempt(() => delegate("Gap sweep", sweepPrompt(verified.map(item => item.finding)), acceptFindings));
   if (!swept.ok) coverage.failedStages.push("Gap sweep: " + swept.reason);
   const extra = swept.ok ? swept.value ?? [] : [];
   const combined = extra.length

@@ -38,14 +38,21 @@ export const findingRow = {
   required: ["file", "summary", "failure_scenario"],
 };
 
-export const reportParameters = {
-  type: "object",
-  properties: {
-    level: { enum: ["low", "medium", "high", "xhigh", "max"] },
-    findings: { type: "array", items: findingRow, maxItems: MAX_FINDINGS },
-  },
-  required: ["findings"],
-};
+function reportSchema(constraints) {
+  return {
+    type: "object",
+    properties: {
+      level: { enum: ["low", "medium", "high", "xhigh", "max"] },
+      findings: { type: "array", items: findingRow, ...constraints },
+    },
+    required: ["findings"],
+  };
+}
+
+export const reportParameters = reportSchema({ maxItems: MAX_FINDINGS });
+// Private cleanup workers use the same rows without the review tool's cap.
+export const cleanupReportParameters = reportSchema({});
+
 export function reportedFindings({ findings, level }) {
   const count = findings.length;
   return {

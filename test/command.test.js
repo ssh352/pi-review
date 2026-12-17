@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
@@ -24,6 +24,8 @@ test("/simplify tells the lead how to gather the diff in both review modes", asy
     getActiveTools: () => tools,
     registerTool() {},
     registerCommand() {},
+    registerShortcut() {},
+    registerMessageRenderer() {},
   });
   const simplify = async command => {
     const result = await handlers.get("input")({ text: command }, {});
@@ -33,9 +35,8 @@ test("/simplify tells the lead how to gather the diff in both review modes", asy
   };
 
   const fanout = await simplify("/simplify");
-  assert.match(fanout, /Run `git diff @\{upstream\}\.\.\.HEAD`/);
-  assert.match(fanout, /also run `git diff HEAD`/);
-  assert.match(fanout, /Launch \*\*4 independent review agents\*\*/);
+  assert.match(fanout, /First call pi_review_changes once/);
+  assert.doesNotMatch(fanout, /subagent/);
 
   tools = ["bash"];
   const quotedTarget = '/simplify "src/file with spaces.js"';
@@ -44,12 +45,31 @@ test("/simplify tells the lead how to gather the diff in both review modes", asy
   assert.match(inline, /Run `git diff @\{upstream\}\.\.\.HEAD`/);
   assert.match(inline, /review that target instead/);
   assert.match(inline, /single-pass inline cleanup/);
+  assert.match(await simplify("/simplify `src/file with spaces.js`"), /^Review target: `src\/file with spaces\.js`\n/);
 
   tools = ["pi_review_changes"];
-  assert.equal(await simplify(quotedTarget), inline);
+  const builtIn = await simplify(quotedTarget);
+  assert.ok(builtIn.includes(JSON.stringify({ operation: "simplify", target: "src/file with spaces.js", limit: "all" })));
+  assert.equal(await simplify("/simplify `src/file with spaces.js`"), builtIn);
+  assert.ok((await simplify('/simplify "`literal.js`"')).includes('"target":"`literal.js`"'));
+  assert.ok((await simplify("/simplify src/a`b.js")).includes('"target":"src/a`b.js"'));
+  assert.equal(await simplify("/simplify"), fanout);
+
+  for (const enabled of [[], ["pi_review_changes"]]) {
+    tools = enabled;
+    for (const text of ["/simplify ``", "/simplify --staged ``", "/simplify staged changes to ``"]) {
+      const warnings = [];
+      const result = await handlers.get("input")({ text }, { hasUI: true, ui: { notify: msg => warnings.push(msg) } });
+      assert.equal(result.action, "handled");
+      assert.match(warnings[0], /Empty \/simplify target/);
+    }
+  }
 });
 
 test("Pi exposes review work before returning the report", async t => {
+  const cleanups = Array.from({ length: 33 }, (_, i) => ({
+    file: "review.txt", line: i + 1, summary: "Reuse helper " + i, failure_scenario: "Duplicated code",
+  }));
   const dir = await mkdtemp(join(tmpdir(), "review-command-"));
   const agentDir = join(dir, "agent");
   const requests = [];
@@ -64,7 +84,10 @@ test("Pi exposes review work before returning the report", async t => {
     const used = messages.flatMap(m => (m.tool_calls ?? []).map(call => call.function.name));
     const prompt = messages.filter(m => m.role === "user").flatMap(m =>
       Array.isArray(m.content) ? m.content.map(part => part.text) : [m.content]).join("\n");
-    if (pauseAfterRead && used.includes("read")) await pauseAfterRead;
+    if (pauseAfterRead && used.includes("read")) {
+      pauseAfterRead.reached.resolve(true);
+      await pauseAfterRead.resume.promise;
+    }
     requests.push({ model, messages, used, available });
     if (providerFailure) {
       res.writeHead(400, { "Content-Type": "application/json" });
@@ -72,11 +95,19 @@ test("Pi exposes review work before returning the report", async t => {
     }
     const outer = available.includes("pi_review_changes") && !["native", "typed-fixes"].includes(model);
     const restricted = model === "typed-fixes" && !available.includes("bash") && available.includes("pi_review_changes");
-    let name, args;
+    let name, args, reply;
     if (model === "simplify") {
       const writes = used.filter(tool => tool === "pi_simplify_write").length;
       const edits = used.filter(tool => tool === "pi_simplify_edit").length;
-      if (available.includes("pi_simplify_edit") && edits < 2) {
+      if (available.includes("pi_review_changes") && !used.includes("pi_review_changes")) {
+        name = "pi_review_changes";
+        args = { operation: "simplify", target: "", limit: "all" };
+      } else if (available.includes("report_findings") && !used.includes("report_findings")) {
+        name = "report_findings";
+        args = { findings: prompt.includes("### Reuse") ? cleanups : [] };
+      } else if (prompt.startsWith("Dedup candidates")) {
+        reply = JSON.stringify(cleanups.map((_, i) => [i]));
+      } else if (available.includes("pi_simplify_edit") && edits < 2) {
         name = "pi_simplify_edit";
         args = { path: "partially-staged.txt", edits: [{ oldText: edits ? "simplified once" : "unstaged", newText: edits ? "simplified twice" : "simplified once" }] };
       } else if (available.includes("pi_simplify_write") && writes < 3) {
@@ -93,12 +124,9 @@ test("Pi exposes review work before returning the report", async t => {
       if (model === "max" && available.includes("subagent") && !used.includes("subagent")) {
         name = "subagent";
         args = { description: "Check defaults", task: "Read review.txt and check the default." };
-      } else if (prompt.includes("/pull/47") && !available.includes("subagent") && !used.includes("read")) {
-        const snapshot = prompt.match(/Patch is captured in ("[^"\n]+")/);
-        if (snapshot) {
-          name = "read";
-          args = { path: JSON.parse(snapshot[1]), offset: 4001, limit: 1 };
-        }
+      } else if (prompt.includes("/pull/47") && !available.includes("subagent") && !used.includes("read_review_diff")) {
+        name = "read_review_diff";
+        args = { page: 4 };
       } else if (available.includes("write") && !used.includes("write") && messages.some(m => JSON.stringify(m.content).includes("Apply the actionable findings"))) {
         name = "write";
         args = { path: "review.txt", content: "checked=true\n" };
@@ -134,7 +162,7 @@ test("Pi exposes review work before returning the report", async t => {
     if (emptyReply) name = undefined;
     const delta = name
       ? { tool_calls: [{ index: 0, id: "call" + requests.length, type: "function", function: { name, arguments: JSON.stringify(args) } }] }
-      : { content: emptyReply ? "" : ["fork", "max"].includes(model) && !outer ? JSON.stringify([finding]) : "Review complete." };
+      : { content: emptyReply ? "" : ["fork", "max"].includes(model) && !outer ? JSON.stringify([finding]) : reply ?? "Review complete." };
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const [part, finish] of [[{ role: "assistant" }, null], [delta, null], [{}, name ? "tool_calls" : "stop"]]) {
       res.write("data: " + JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model,
@@ -198,6 +226,33 @@ esac
     run.child.stdin.end();
     return (await run).stdout;
   };
+  await t.test("background review releases the launch signal after failed attachment reads", async () => {
+    let review, launchSignal;
+    register({
+      on() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
+      getSettings: () => ({}),
+      registerTool(tool) { if (tool.name === "pi_review_changes") review = tool; },
+    });
+    const ctx = {
+      cwd: dir, mode: "tui", model: {}, ui: { setWidget() {} },
+      reviewActions: { attachmentReads: [{ mention: "missing/", name: "ls", args: { path: "missing" } }] },
+      async executeTool(_name, _args, { signal }) {
+        launchSignal = signal;
+        return { isError: true, result: { content: [{ type: "text", text: "Missing directory" }] } };
+      },
+    };
+    const launch = () => review.execute("review", { operation: "review", format: "text", target: "review.txt" },
+      new AbortController().signal, undefined, ctx);
+    assert.match((await launch()).content[0].text, /Running in the background/);
+    assert.equal(launchSignal.aborted, true);
+
+    ctx.executeTool = async (_name, _args, { signal }) => {
+      launchSignal = signal;
+      throw Error("Read failed");
+    };
+    await assert.rejects(launch(), /Read failed/);
+    assert.equal(launchSignal.aborted, true);
+  });
   for (const mode of modes) await t.test(mode, async () => {
     const selected = { native: ["--tools", "bash,read,report_findings,pi_review_changes"], fork: [],
       direct: ["--tools", "read,pi_review_changes"], max: ["-e", subagentExtension, "--tools", "bash,read,pi_review_changes,subagent"],
@@ -237,9 +292,10 @@ esac
       assert.ok(update && events.indexOf(update) < events.indexOf(report));
     }
   });
-  await t.test("an effort the model cannot think at is reported, not silently clamped", async () => {
+  await t.test("explicit max keeps the report free of thinking fallback notices", async () => {
     const stdout = await cli("bare-no-map", "text", [], "/review max");
-    assert.match(stdout, /This model does not support max thinking, so this max-effort review runs at high\./);
+    assert.doesNotMatch(stdout, /does not support max thinking/);
+    assert.match(stdout, /Review complete\./);
   });
   await t.test("plain print returns the complete report and restores the selected provider for the next prompt", async () => {
     assert.equal((await cli("fork", "text", [], "/review high")).trim(), JSON.stringify([finding]));
@@ -270,16 +326,12 @@ esac
     }
     assert.match(await readFile(cliLog, "utf8"), /api repos\/org\/repo\/pulls\/45\/files --paginate --slurp --hostname github\.example/);
   });
-  await t.test("a managed reviewer reads the tail of a large remote patch and the snapshot is removed", async t => {
-    const installed = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "npm/node_modules/pi-subagents/bundle/index.js");
-    try { await access(installed); } catch (error) { if (error.code === "ENOENT") return t.skip("pi-subagents is not installed"); throw error; }
+  await t.test("a built-in reviewer reads the last page of the captured remote patch", async () => {
     const before = requests.length;
     await writeFile(env.REVIEW_REMOTE_PATCH, "+remote change\n".repeat(4000) + "+REMOVED_REMOTE_ONLY_FLAG\n");
-    await cli("max", "json", ["-e", installed, "--tools", "read,pi_review_changes,subagent"], "/review max https://github.com/org/repo/pull/47");
-    const child = requests.slice(before).find(req => !req.available.includes("subagent") && req.used.includes("read"));
+    await cli("max", "json", ["--tools", "read,pi_review_changes"], "/review max https://github.com/org/repo/pull/47");
+    const child = requests.slice(before).find(req => !req.available.includes("subagent") && req.used.includes("read_review_diff"));
     assert.ok(child?.messages.some(message => message.role === "tool" && JSON.stringify(message.content).includes("+REMOVED_REMOTE_ONLY_FLAG")));
-    const read = child.messages.flatMap(message => message.tool_calls ?? []).find(call => call.function.name === "read");
-    await assert.rejects(access(JSON.parse(read.function.arguments).path), { code: "ENOENT" });
   });
   await t.test("restricted slash review sees only the review turn and the parent still retains its history", async () => {
     await writeFile(join(dir, "review-notes.txt"), "Review-only marker 1149\n");
@@ -466,14 +518,23 @@ esac
     await assert.rejects(cli("fork", "text", ["-e", guard], "/review high"), /Review blocked by fixture/);
     assert.equal(requests.length, before);
   });
-  await t.test("Pi displays reviewer activity in the terminal before the fork completes", async t => {
+  await t.test("Pi shows live reviewers, accepts chat during max and delivers the report", async t => {
     try { await exec("tmux", ["-V"]); } catch { return t.skip("tmux unavailable"); }
     const socket = join(dir, "tmux.sock");
     const tmux = (...args) => exec("tmux", ["-S", socket, ...args], { cwd: dir, env });
-    let release;
-    pauseAfterRead = new Promise(resolve => { release = resolve; });
+    // Wait for the fixture's post-read request before timing terminal redraws.
+    // Cold Pi launches can take longer than the screen polling budget under load.
+    function holdAfterRead() {
+      pauseAfterRead = { reached: Promise.withResolvers(), resume: Promise.withResolvers() };
+    }
+    async function waitForRead() {
+      const reached = await Promise.race([pauseAfterRead.reached.promise, delay(30_000, false, { ref: false })]);
+      if (!reached) assert.fail("Timed out waiting for the reviewer to read review.txt\n" +
+        (await tmux("capture-pane", "-p")).stdout);
+    }
+    holdAfterRead();
     t.after(async () => {
-      release();
+      pauseAfterRead.resume.resolve();
       pauseAfterRead = undefined;
       await tmux("kill-server").catch(() => {});
     });
@@ -481,17 +542,79 @@ esac
     async function screen(pattern) {
       let frame;
       for (let i = 0; i < 100; i++) {
-        frame = (await tmux("capture-pane", "-pt", "0")).stdout;
-        if (pattern.test(frame)) return;
+        frame = (await tmux("capture-pane", "-p")).stdout;
+        if (pattern.test(frame)) return frame;
         await delay(100);
       }
       assert.match(frame, pattern);
     }
-    await screen(/read review\.txt|read completed/);
-    release();
-    await screen(/The check is disabled\./);
+    await waitForRead();
+    await screen(/1 agent .*alt\+a/);
+    await tmux("send-keys", "M-a");
+    const progress = await screen(/Reviewing changes · Read review\.txt · 1 tool use · \d+s · \d+ tokens/);
+    assert.doesNotMatch(progress, /Model turn|characters received/);
+    await tmux("send-keys", "Enter");
+    await screen(/esc back/);
+    pauseAfterRead.resume.resolve();
+    await screen(/^(?![\s\S]*Review agents ·)[\s\S]*The check is disabled\./);
     const preferences = join(agentDir, "extensions", "ssh352-pi-review", "config.json");
     assert.deepEqual(JSON.parse(await readFile(preferences, "utf8")), { effort: "high", limit: 5 });
+
+    // The fixture lead requests one reviewer. Hold that child after a read
+    // to inspect both contexts without loading an external subagent tool.
+    const startingAt = requests.length;
+    holdAfterRead();
+    const guard = join(dir, "block-read.js");
+    await writeFile(guard, 'export default pi => pi.on("tool_call", e => e.toolName === "read" ? {block:true,reason:"Blocked background read"} : undefined);');
+    await writeFile(preferences, JSON.stringify({ effort: "max", limit: 5 }));
+    await tmux("new-window", "-n", "max", "pi", ...baseArgs, "-e", guard, "--model", "max", "/code-review");
+    await waitForRead();
+    const launch = await screen(/2 agents .*2 tools/);
+    assert.match(launch, /Reusing max review effort\.[\s\S]*Reusing --max-findings 5\.[\s\S]*Running in the background/);
+    const runs = requests.slice(startingAt);
+    assert.equal(runs.length, 2);
+    const [lead, child] = runs;
+    assert.ok(lead.available.includes("subagent"));
+    assert.match(JSON.stringify(lead.messages), /10 independent finder angles/);
+    assert.ok(!child.available.includes("subagent"));
+    assert.match(JSON.stringify(child.messages), /Read review.txt and check the default/);
+    await tmux("send-keys", "Left");
+    const agents = await screen(/Review agents · max · 2 running/);
+    assert.match(agents, /Reviewing changes/);
+    assert.match(agents, /Check defaults/);
+    await tmux("resize-window", "-x", "84", "-y", "11");
+    await tmux("send-keys", "Down", "Enter");
+    const detail = await screen(/esc back/);
+    assert.match(detail, /Check defaults/);
+    assert.match(detail, /read review.txt failed/);
+    await tmux("send-keys", "Escape");
+    await screen(/esc close/);
+    await tmux("send-keys", "Escape");
+    await screen(/^(?![\s\S]*esc close)[\s\S]*2 agents .*alt\+a/);
+    await tmux("resize-window", "-x", "125", "-y", "45");
+    await tmux("send-keys", "Continue normally.", "Enter");
+    const chat = await screen(/Review complete\./);
+    assert.match(chat, /2 agents/);
+    pauseAfterRead.resume.resolve();
+    const report = await screen(/The check is disabled\./);
+    assert.doesNotMatch(report, /Incomplete review/);
+    assert.match(report, /Code review · max · \d+ tools · \d+s · [\d.k]+ tokens/);
+    const body = report.split("Code review · max · ").at(-1);
+    assert.match(body, /Reusing max review effort\.[\s\S]*Reusing --max-findings 5\.[\s\S]*The check is disabled\./);
+    assert.doesNotMatch(body, /Running in the background/);
+    assert.ok(requests.slice(startingAt).some(r => JSON.stringify(r.messages).includes("Blocked background read")));
+    await tmux("send-keys", "M-a");
+    const finished = await screen(/No active review agents\./);
+    assert.doesNotMatch(finished, /Review agents ·/);
+    holdAfterRead();
+    await tmux("send-keys", "/review max", "Enter");
+    await waitForRead();
+    await screen(/2 agents .*2 tools/);
+    await tmux("send-keys", "M-a");
+    await screen(/x stop review/);
+    await tmux("send-keys", "x");
+    await screen(/^(?![\s\S]*Review agents ·)[\s\S]*Review stopped\./);
+    pauseAfterRead.resume.resolve();
   });
   await t.test("simplify undo resumes the checkpoint and preserves later and staged changes", async () => {
     const sessions = join(dir, "simplify-sessions");
@@ -508,7 +631,13 @@ esac
     const stdout = await cli("simplify", "json", ["--session-dir", sessions], "/simplify");
     const events = stdout.trim().split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
     const writes = events.filter(event => event.type === "tool_execution_end");
+    const reviewers = requests.slice(startingAt).filter(r => r.available.includes("report_findings") && !r.used.length);
+    assert.equal(reviewers.length, 4);
+    assert.equal(writes[0].result.details.findings.length, cleanups.length);
+    assert.equal(writes[0].result.details.coverage, undefined);
+    assert.ok(reviewers.every(r => !r.available.some(name => name.startsWith("pi_simplify_") || name === "subagent")));
     assert.deepEqual(writes.map(event => [event.toolName, event.isError]), [
+      ["pi_review_changes", false],
       ["pi_simplify_edit", false], ["pi_simplify_edit", false], ["pi_simplify_write", false],
       ["pi_simplify_write", false], ["pi_simplify_write", false],
     ]);

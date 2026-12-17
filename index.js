@@ -6,14 +6,14 @@ import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { parseReview, reviewSettings, thinkingNotice, unquote } from "./src/options.js";
-import { diffPage, gitLabReference, reviewDiff, reviewHost, reviewTarget } from "./src/diff.js";
+import { diffPage, gitLabReference, reviewDiff, reviewHost, reviewTarget, stagedPath } from "./src/diff.js";
+import { registerReviewUI } from "./src/review-ui.js";
 import { foregroundDispatch } from "./src/dispatch.js";
 import { foregroundReview, planFor, runWorkflow, simplifyReview } from "./src/workflow.js";
 import { forkReviewer, makeReviewer, reviewerProgress, ReviewUsage, reviewRetryPolicy } from "./src/worker.js";
 import { forkReport, formatFindings } from "./src/parse.js";
 import { cellFor, reviewLimit } from "./src/cells.js";
-import { MAX_FINDINGS, reportedFindings, reportParameters } from "./src/schema.js";
-import { nativeDelegation } from "./src/delegation.js";
+import { reportedFindings, reportParameters } from "./src/schema.js";
 import { checkpointInstructions, registerRewind } from "./src/rewind.js";
 
 const fixInstruction = "Apply the actionable findings to the working tree. Check each finding against the current files, preserve intended behavior, and keep edits within the reviewed scope. Skip stale, incorrect or out-of-scope suggestions. Check the edits and summarize what you fixed or skipped. Leave commits and pushes to the user.";
@@ -69,8 +69,39 @@ function retryFor(pi, text) {
   return reviewRetryPolicy(SettingsManager.inMemory(settings).getRetrySettings(), settings, text);
 }
 
+async function textReview(ctx, scope, { effort, stated, runSignal, progress, usage, retry, notices }) {
+  const cell = cellFor(effort);
+  const subagents = planFor(cell).kind === "fanout";
+  // The lead controls delegation in both modes. Backgrounding only changes
+  // how Pi runs the review and delivers its progress and report.
+  const delegationErrors = [];
+  const review = forkReviewer(ctx, scope, effort, runSignal, progress, {
+    subagents, usage, retry,
+    onDelegationError: message => delegationErrors.push(message),
+  });
+  const gather = scope.patch === undefined
+    ? "## Gather the diff\nInterpret the supplied review target. Use read_review_diff for each file or revision it refers to, following all diff cursors. " +
+      (scope.branch ? "Choose the comparison that represents the named branch in this checkout. Use an explicit base...head or base..head range in read_review_diff. " : "") +
+      "Use file reads for context. If the scope cannot be resolved, explain what is missing."
+    : scope.staged ? "## Gather the diff\nReview the captured staged changes in Git's index. Use the working copy only for context and distinguish it from the index." : undefined;
+  const recipe = foregroundReview(cell, stated, { subagents, typed: false, captured: true, gather });
+  const empty = cell === "low" ? "(none)" : "[]";
+  const answer = scope.patch?.trim() === "" && !scope.attachments?.length ? empty :
+    await review("Review", [recipe, ctx.reviewActions?.instructions].filter(Boolean).join("\n\n"));
+  const report = forkReport(answer);
+  const findings = report.findings ?? (["(none)", "No findings."].includes(answer) ? [] : undefined);
+  const launchNotice = delegationErrors.length ? "Pi reported " + delegationErrors.length +
+    (delegationErrors.length === 1 ? " failed reviewer attempt. " : " failed reviewer attempts. ") + delegationErrors[0] : undefined;
+  const text = [...notices, launchNotice, ctx.printRawReport ? answer : report.text]
+    .filter(Boolean).join("\n\n");
+  return { content: [{ type: "text", text }], usage: usage.total,
+    details: { effort, limit: stated, findings, answer, ...(delegationErrors.length ? { delegationErrors } : {}),
+      ...(ctx.printRawReport !== undefined ? { foreground: true } : {}) } };
+}
+
 export default function register(pi) {
   const dispatch = foregroundDispatch(pi);
+  const reviews = registerReviewUI(pi);
   const rewind = registerRewind(pi);
   const pendingReviews = new Map();
   const pendingSimplifies = new Set();
@@ -229,14 +260,22 @@ export default function register(pi) {
     if (!match) return { action: "continue" };
     const raw = match[2] || "";
     if (match[1] === "simplify") {
-      const subagents = pi.getActiveTools().includes("subagent");
-      const text = simplifyReview(raw.trim(), subagents) + "\n" + checkpointInstructions;
+      const builtIn = pi.getActiveTools().includes("pi_review_changes");
+      const target = /^`([^`]+)`$/.exec(raw)?.[1] ?? (builtIn ? unquote(raw) : raw.trim());
+      if (raw === "``" || stagedPath(target) === "``") {
+        const message = "Empty /simplify target. Supply a path or omit the target to clean the whole diff.";
+        if (ctx.hasUI) ctx.ui.notify(message, "warning");
+        else console.error(message);
+        return { action: "handled" };
+      }
+      const text = simplifyReview(target, builtIn) + "\n" + checkpointInstructions;
       pendingSimplifies.add(text);
       return { action: "transform", text };
     }
+    const parsed = parseReview(raw);
     let options;
     try {
-      options = await reviewSettings(join(getAgentDir(), "extensions", "ssh352-pi-review"), parseReview(raw), ctx.thinkingLevel,
+      options = await reviewSettings(join(getAgentDir(), "extensions", "ssh352-pi-review"), parsed, ctx.thinkingLevel,
         { persist: ctx.mode === "tui", legacy: join(getAgentDir(), "ssh352-pi-review") });
     } catch (error) {
       return { action: "transform", text: "Tell the user their /" + match[1] + " command could not start: " + error.message };
@@ -248,7 +287,7 @@ export default function register(pi) {
     const limit = reviewLimit(cell, options.limit, typed);
     if (options.reusedLimit) options.notices.push("Reusing --max-findings " + options.limit + ". Pass --max-findings default to restore the usual limit.");
     if (options.requestedLimit !== undefined && limit !== options.requestedLimit) options.notices.push("This review supports up to " + limit + " findings.");
-    const clamped = thinkingNotice(ctx.model, thinking);
+    const clamped = parsed.effort ? undefined : thinkingNotice(ctx.model, thinking);
     if (clamped) options.notices.push(clamped);
     const { target, attachments } = await reviewTarget(ctx.cwd, options.target);
     if (attachments.length) options.target = unquote(target);
@@ -261,6 +300,10 @@ export default function register(pi) {
     const targetHint = host ? "The target is a " + host + (host === "GitLab" ? " merge request. Use glab." : " pull request. Use gh.") : "";
     if (options.comment) options.posting = commentInstruction(host, options.target);
     if (!typed && tools.includes("pi_review_changes")) {
+      if (reviews.running) {
+        ctx.ui.notify("A code review is already running. Press alt+a to inspect or stop it.", "info");
+        return { action: "handled" };
+      }
       const label = "`" + event.text.trim() + "`";
       pendingReviews.set(label, { request: { operation: "review", target: options.target, effort: options.effort, limit: options.limit, format: "text" },
         actions: { fix: options.fix, comment: options.comment, postingHost: options.comment && host, attachmentReads,
@@ -276,6 +319,9 @@ export default function register(pi) {
     const gather = useDiffTool ? "Read the diff by calling pi_review_changes with " +
       JSON.stringify({ operation: "review", target: options.target, format: "diff" }) +
       ". If the result gives a cursor, repeat the same call with that cursor until you have read every page." : undefined;
+    // Structured reports and reviews without pi_review_changes use the session's
+    // tools. An active subagent lets max verify findings independently.
+    // Otherwise the lead checks all ten angles and verifies its own findings.
     const subagents = tools.includes("subagent");
     const plan = planFor(cell);
     const nativeParams = subagents && plan.kind === "fanout" &&
@@ -355,6 +401,7 @@ export default function register(pi) {
       return new Text([theme.bold(title), args.effort, args.target].filter(Boolean).join(" · "), 0, 0);
     },
     renderResult(result, { expanded, isPartial }) {
+      if (isPartial && expanded && result.details?.expanded) return new Text(result.details.expanded, 0, 0);
       if (!isPartial && !expanded && result.details?.foreground) return new Container();
       return new Text(result.content.filter(block => block.type === "text").map(block => block.text).join("\n"), 0, 0);
     },
@@ -384,59 +431,44 @@ export default function register(pi) {
       if (request.format === "diff") return diffPage(scope.patch, request.cursor);
       if (!ctx.model) throw new Error("Select a model in Pi before starting a review.");
       const stop = new AbortController();
-      const runSignal = signal ? AbortSignal.any([stop.signal, signal]) : stop.signal;
+      const runSignal = AbortSignal.any([stop.signal, sessionShutdown.signal, ...(signal ? [signal] : [])]);
       const usage = new ReviewUsage();
       const retry = retryFor(pi, useFork);
       const effort = request.effort ?? "high";
       const cell = cellFor(effort);
-      const stated = reviewLimit(cell, request.limit, !useFork);
-      const limit = stated === "all" ? MAX_FINDINGS : stated;
       if (useFork) {
-        const attachments = ctx.reviewActions?.attachmentReads ?? [];
-        if (attachments.length) {
-          scope.attachments = [];
-          for (const { mention, name, args } of attachments) {
+        const stated = reviewLimit(cell, request.limit, false);
+        const notices = [...(ctx.reviewNotices ?? []), scope.scopeNotice].filter(Boolean);
+        const run = (signal, progress) => textReview(ctx, scope, {
+          effort, stated, runSignal: signal, progress, usage, retry, notices,
+        });
+        try {
+          scope.attachments = [...(ctx.reviewActions?.images ?? [])];
+          for (const { mention, name, args } of ctx.reviewActions?.attachmentReads ?? []) {
             runSignal.throwIfAborted();
             progress("Read attachment", mention);
             const outcome = await ctx.executeTool(name, args, { signal: runSignal });
             scope.attachments.push({ type: "text", text: "User-supplied attachment @" + mention +
               (outcome.isError ? " could not be read:" : ":") }, ...outcome.result.content);
           }
-        }
-        const subagents = pi.getActiveTools().includes("subagent");
-        const shutdown = sessionShutdown.signal;
-        const delegationErrors = [];
-        const review = forkReviewer(ctx, scope, effort, runSignal, progress, {
-          subagents, usage, retry,
-          connect: () => nativeDelegation(pi, pi.getAllTools().find(tool => tool.name === "subagent"), ctx, effort, runSignal, usage, shutdown),
-          onDelegationError: message => delegationErrors.push(message),
-        });
-        try {
-          const gather = scope.patch === undefined
-            ? "## Gather the diff\nInterpret the supplied review target. Use read_review_diff for each file or revision it refers to, following all diff cursors. " +
-              (scope.branch ? "Choose the comparison that represents the named branch in this checkout. Use an explicit base...head or base..head range in read_review_diff. " : "") +
-              "Use file reads for context. If the scope cannot be resolved, explain what is missing."
-            : scope.staged ? "## Gather the diff\nReview the captured staged changes in Git's index. Use the working copy only for context and distinguish it from the index." : undefined;
-          const recipe = foregroundReview(cell, stated, { subagents, typed: false, captured: true, gather });
-          const empty = cell === "low" ? "(none)" : "[]";
-          const answer = scope.patch?.trim() === "" && !attachments.length ? empty :
-            await review("Review", [recipe, ctx.reviewActions?.instructions].filter(Boolean).join("\n\n"));
-          const report = forkReport(answer);
-          const findings = report.findings ?? (["(none)", "No findings."].includes(answer) ? [] : undefined);
-          const launchNotice = delegationErrors.length ? "Pi reported " + delegationErrors.length +
-            (delegationErrors.length === 1 ? " failed reviewer attempt. " : " failed reviewer attempts. ") + delegationErrors[0] : undefined;
-          const text = [...(ctx.reviewNotices ?? []), scope.scopeNotice, launchNotice, ctx.printRawReport ? answer : report.text]
-            .filter(Boolean).join("\n\n");
-          return { content: [{ type: "text", text }], usage: usage.total,
-            details: { effort, limit: stated, findings, answer, ...(delegationErrors.length ? { delegationErrors } : {}),
-              ...(ctx.printRawReport !== undefined ? { foreground: true } : {}) } };
-        } catch (error) {
-          if (runSignal.aborted) throw error;
-          return { content: [{ type: "text", text: error.message ?? String(error) }], details: {}, usage: usage.total, isError: true };
+          if (ctx.mode === "tui" && ctx.reviewActions && !ctx.reviewActions.fix && !ctx.reviewActions.comment &&
+              (scope.patch?.trim() !== "" || scope.attachments.length)) {
+            runSignal.throwIfAborted();
+            reviews.queue(ctx, effort, run);
+            const text = [...notices, "Running in the background as @code-review · alt+a to inspect"].join("\n\n");
+            return { content: [{ type: "text", text }], details: { foreground: true } };
+          }
+          try {
+            return await run(runSignal, progress);
+          } catch (error) {
+            if (runSignal.aborted) throw error;
+            return { content: [{ type: "text", text: error.message ?? String(error) }], details: {}, usage: usage.total, isError: true };
+          }
         } finally {
           stop.abort();
         }
       }
+      const limit = request.operation === "simplify" ? (request.limit ?? "all") : reviewLimit(cell, request.limit, true);
       let findings = [];
       let coverage = { failedStages: [], deduplicated: true, narrative: "" };
       try {
@@ -445,7 +477,8 @@ export default function register(pi) {
             ? (ctx.thinkingLevel ?? pi.getThinkingLevel())
             : effort;
           const ask = makeReviewer(ctx, scope, thinking, runSignal, progress, { usage, retry });
-          ({ findings, coverage } = await runWorkflow({ operation: request.operation, effort, limit, cell }, ask, () => runSignal.aborted));
+          const sessionId = ctx.sessionManager.getSessionId();
+          ({ findings, coverage } = await runWorkflow({ operation: request.operation, effort, limit, cell, sessionId }, ask, () => runSignal.aborted));
         }
       } catch (error) {
         if (signal?.aborted) throw error;

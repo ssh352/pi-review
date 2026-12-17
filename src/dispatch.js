@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { reviewerStream } from "./worker.js";
 
-// Pi grants nested tools their permission-checked execution context only when
-// Pi dispatches a tool call. These two local messages drive that pipeline
-// without asking a provider to launch the fork or interpret its answer.
+// Launch through a Pi turn so tool permissions apply. Local messages return
+// either a background acknowledgement or the complete foreground report
+// without spending a model call to launch or summarize the review.
 export function foregroundDispatch(pi) {
   let active;
   const provider = "pi-review-local-" + randomUUID();
@@ -66,6 +66,13 @@ export function foregroundDispatch(pi) {
       pi.unregisterProvider(provider);
     }
   }
+  // Pi normalizes images after before_agent_start. Take only the launching
+  // user message, and keep the image data out of the tool arguments.
+  pi.on("message_start", ({ message }) => {
+    if (!active?.request || message.role !== "user" || active.actions.images) return;
+    const images = Array.isArray(message.content) ? message.content.filter(block => block.type === "image") : [];
+    active.actions = { ...active.actions, images };
+  });
   // Restore before any queued user input or follow-up reaches a provider.
   pi.on("turn_end", async (event, ctx) => {
     if (!active || active.restricted || event.message.provider !== provider ||
@@ -86,7 +93,7 @@ export function foregroundDispatch(pi) {
         // session level against the model it is switching to, so declaring the
         // stub non-reasoning would park the session at "off" for the run.
         models: [{ id: "foreground", name: "Code review", reasoning: model.reasoning,
-          thinkingLevelMap: model.thinkingLevelMap, input: model.input,
+          thinkingLevelMap: model.thinkingLevelMap, input: model.input, inputLimits: model.inputLimits,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow: model.contextWindow, maxTokens: model.maxTokens }],
       });

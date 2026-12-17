@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -37,24 +38,32 @@ async function githubPatch(run, target, signal) {
 
 export const DIFF_PAGE_SIZE = 18000;
 
+// Pi's terminal inserts the temporary image path at the cursor on paste.
+function clipboardImage(word) {
+  return dirname(word) === tmpdir() &&
+    /^pi-clipboard-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.(?:png|jpg|webp|gif)$/i.test(basename(word));
+}
+
 // The reference wraps the target in backticks before scanning it for mentions.
 // An @ at the start is part of the target. Subsequent @files are attachments.
 export async function reviewTarget(cwd, target) {
   const tokens = [...target.matchAll(/@"[^"]*"|"[^"]*"|'[^']*'|\S+/g)];
-  const mentions = tokens.slice(1).filter(match => match[0].startsWith("@"));
+  const mentions = tokens.filter(([word], i) => (i > 0 && word.startsWith("@")) || clipboardImage(word));
   if (!mentions.length) return { target, attachments: [] };
-  try {
-    await lstat(resolve(cwd, target));
-    return { target, attachments: [] }; // A literal filename still wins.
-  } catch (error) {
-    if (!["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) throw error;
+  if (!clipboardImage(target)) {
+    try {
+      await lstat(resolve(cwd, target));
+      return { target, attachments: [] }; // A literal filename still wins.
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) throw error;
+    }
   }
   const attachments = [];
   const parts = [];
   let end = 0;
   const seen = new Set();
   for (const match of mentions) {
-    const word = match[0].slice(1);
+    const word = match[0].replace(/^@/, "");
     const mention = word.replace(/^"([^"]+)"$/, "$1");
     if (mention.endsWith(" (agent)")) continue;
     const file = /^([^#]+)(?:#L(\d+)(?:-(\d+))?)?(?:#[^#]*)?$/.exec(mention);
@@ -140,6 +149,12 @@ export async function finderBudget(cwd, target, signal) {
     return "";
   }
 }
+// null means no staged prefix. An empty path selects the entire index.
+export function stagedPath(target) {
+  const match = /^(?:--staged|--cached|staged changes)(?:\s+(?:(?:to|in|for)\s+)?(.+))?$/i.exec(target);
+  return match && (match[1] ?? "");
+}
+
 export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = false, staged = false } = {}) {
   const run = async (binary, args, env) => {
     const { stdout } = await exec(binary, args, { cwd, signal, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -173,13 +188,14 @@ export async function reviewDiff(cwd, target = "", signal, { allowUnresolved = f
   };
   // Interpret explicit staged intent, while preserving a literal filename with
   // that spelling. Keep the original working-tree comparison for other requests.
-  const stagedTarget = /^(?:--staged|--cached|staged changes)(?:\s+(?:(?:to|in|for)\s+)?(.+))?$/i.exec(target);
-  if (stagedTarget && !await lstat(resolve(cwd, target)).catch(error => {
+  const stagedTarget = stagedPath(target);
+  if (stagedTarget !== null && !await lstat(resolve(cwd, target)).catch(error => {
     if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) return;
     throw error;
   })) {
     staged = true;
-    target = (stagedTarget[1] ?? "").replace(/^"([^"]*)"$|^'([^']*)'$/, (_, a, b) => a ?? b);
+    if (stagedTarget === "``") throw new Error("Empty backtick-quoted staged path.");
+    target = stagedTarget.replace(/^"([^"]*)"$|^'([^']*)'$|^`([^`]+)`$/, (_, a, b, c) => a ?? b ?? c);
   }
   if (staged) {
     return { patch: await diff("--cached", "--", ...(target ? [":(literal)" + target] : [])), target, staged };
