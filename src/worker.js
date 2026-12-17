@@ -37,9 +37,10 @@ export class ReviewUsage {
 }
 
 function toolActivity(name, args = {}) {
+  if (name === "grep") return ["Search", args.pattern, args.path].filter(Boolean).join(" ");
   if (name === "read_review_git") {
-    const action = { search: "Search", log: "History", show: "Show", blame: "Blame" }[args.action] ?? "Git";
-    return [action, args.pattern, args.revision, args.path].filter(Boolean).join(" ");
+    const action = { log: "History", show: "Show", blame: "Blame" }[args.action] ?? "Git";
+    return [action, args.revision, args.path].filter(Boolean).join(" ");
   }
   const label = { read_review_diff: "read diff", read_review_pr_file: "read PR file",
     check_review_syntax: "Syntax check", report_findings: "Report findings" }[name] ?? name;
@@ -99,11 +100,50 @@ function sessionTools(ctx, names) {
 }
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const reviewGit = "git --no-pager -c core.fsmonitor= -c core.hooksPath=/dev/null";
 
 async function reviewCommand(ctx, prefix, args, signal) {
   const command = [prefix, ...args.map(quote)].join(" ");
   const outcome = await ctx.executeTool("bash", { command }, { signal });
   return { ...outcome.result, isError: outcome.isError };
+}
+
+function shellGrep(ctx) {
+  return {
+    name: "grep", label: "Search files",
+    description: "Search file contents by regex (ripgrep or extended grep). Pass a specific file or directory to search an ignored dependency. Returns up to 100 matches.",
+    parameters: Type.Object({
+      pattern: Type.String({ minLength: 1 }), path: Type.Optional(Type.String({ minLength: 1 })),
+      literal: Type.Optional(Type.Boolean()), ignoreCase: Type.Optional(Type.Boolean()),
+    }),
+    async execute(_id, { pattern, path = ".", literal, ignoreCase }, signal) {
+      // Claude Code suggests shell grep. Prefer rg here to match Pi's native regex and ignore rules.
+      const flags = ignoreCase ? "-i" : "";
+      const extended = literal ? "-F" : "-E";
+      const command = `set -o pipefail
+target=${quote(path === "-" ? "./-" : path)}
+pattern=${quote(pattern)}
+{
+  if command -v rg >/dev/null 2>&1; then
+    rg --no-config --hidden -g '!.git' -nH --color never ${flags} ${literal ? "-F" : ""} -e "$pattern" -- "$target"
+  elif [ -d "$target" ] && ${reviewGit} -C "$target" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    # Keep ordinary directory searches scoped to Git-visible files.
+    ignored=
+    if ${reviewGit} -C "$target" check-ignore -q -- .; then ignored=--no-exclude-standard; fi
+    ${reviewGit} -C "$target" grep --untracked $ignored --no-textconv -n -I ${flags} ${extended} -e "$pattern" -- .
+  else
+    grep -rnHI --exclude-dir=.git ${flags} ${extended} -e "$pattern" -- "$target"
+  fi || case $? in
+    1) echo "No matches found" ;;
+    141) : ;; # awk closed the pipe at the match limit
+    *) exit "$?" ;;
+  esac
+} | awk 'NR == 101 { print "[100 match limit reached]"; exit }
+         { print (length > 500 ? substr($0,1,500) " [truncated]" : $0) }'`;
+      const outcome = await ctx.executeTool("bash", { command, timeout: 30 }, { signal });
+      return { ...outcome.result, isError: outcome.isError };
+    },
+  };
 }
 
 function syntaxCheck(ctx) {
@@ -263,37 +303,43 @@ export function reviewerStream(ctx, model, request, options, policy, onRetry, re
   };
 }
 
-export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, {
-  plainText = false, lead = false, additionalTools = [], usage, transcriptDir, retry,
-} = {}) {
-  const userAgentDir = resolve(getAgentDir());
+// Claude Code agents can inherit broader permissions. Keep Pi's reviewer tools
+// read-only even when the lead can apply fixes or post comments.
+export function reviewerReadTools(ctx) {
   const readTools = sessionTools(ctx, ["read", "grep", "find", "ls"]);
-  if (ctx.tools.some(tool => tool.name === "bash")) readTools.push({
+  if (!ctx.tools.some(tool => tool.name === "bash")) return readTools;
+  if (!readTools.some(tool => tool.name === "grep")) readTools.push(shellGrep(ctx));
+  readTools.push({
     name: "read_review_git", label: "Inspect Git repository",
-    description: "Search source text in the working tree, read commit history, show a commit or its version of a file, or blame a file. Paths are relative to the working directory. Use revision and path together with show to read historical contents.",
+    description: "Read commit history, show a commit or its version of a file, or blame a file. Paths are relative to the working directory. Use revision and path together with show to read historical contents.",
     parameters: Type.Object({
-      action: Type.Union(["search", "log", "show", "blame"].map(value => Type.Literal(value))),
-      pattern: Type.Optional(Type.String()), path: Type.Optional(Type.String()), revision: Type.Optional(Type.String()),
+      action: Type.Union(["log", "show", "blame"].map(value => Type.Literal(value))),
+      path: Type.Optional(Type.String()), revision: Type.Optional(Type.String()),
     }),
-    async execute(_id, { action, pattern, path, revision }, childSignal) {
+    async execute(_id, { action, path, revision }, childSignal) {
       if (revision && !/^[A-Za-z0-9_@][\w./~^@{}-]*$/.test(revision)) throw new Error("Invalid Git revision.");
       const paths = path ? [path] : [];
       let args;
-      if (action === "search") {
-        if (!pattern) throw new Error("Search requires a pattern.");
-        args = ["grep", "--untracked", "--no-textconv", "-n", "-I", "-F", "-e", pattern, "--", ...paths];
-      } else if (action === "log") {
+      if (action === "log") {
         args = ["log", "-40", "--no-show-signature", "--format=%h %as %s", revision || "HEAD", "--", ...paths];
       } else if (action === "show") {
         args = ["show", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color",
           path ? (revision || "HEAD") + ":./" + path : revision || "HEAD", "--"];
-      } else {
+      } else if (action === "blame") {
         if (!path) throw new Error("Blame requires a path.");
         args = ["blame", "--no-textconv", ...(revision ? [revision] : []), "--", path];
-      }
-      return reviewCommand(ctx, "git --no-pager --literal-pathspecs -c core.fsmonitor= -c core.hooksPath=/dev/null", args, childSignal);
+      } else throw new Error("Use grep for source searches. Git actions are log, show and blame.");
+      return reviewCommand(ctx, reviewGit + " --literal-pathspecs", args, childSignal);
     },
   });
+  return readTools;
+}
+
+export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, {
+  plainText = false, lead = false, additionalTools = [], usage, transcriptDir, retry,
+} = {}) {
+  const userAgentDir = resolve(getAgentDir());
+  const readTools = reviewerReadTools(ctx);
   const { tool: diffTool, context } = reviewerDiff(ctx, scope);
   return (stage, task, accept = () => true) => trackReviewer(reportProgress, stage, async (progress, markFailed) => {
     const report = accept.reportParameters;

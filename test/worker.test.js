@@ -1,9 +1,82 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { forkReviewer, reviewerProgress } from "../src/worker.js";
+import { forkReviewer, reviewerProgress, reviewerReadTools } from "../src/worker.js";
 import { runWorkflow } from "../src/workflow.js";
+
+test("reviewers respect native grep permissions and never retry a denied search through bash", async () => {
+  const tools = ["read", "edit", "write"].map(name => ({ name }));
+  assert.deepEqual(reviewerReadTools({ tools }).map(tool => tool.name), ["read"]);
+  assert.deepEqual(reviewerReadTools({ tools: [{ name: "grep" }] }).map(tool => tool.name), ["grep"]);
+  const signal = new AbortController().signal;
+  const args = { pattern: "a|b", glob: "*.ts" };
+  const calls = [];
+  const available = reviewerReadTools({
+    tools: [...tools, { name: "grep" }, { name: "bash" }],
+    async executeTool(...call) {
+      calls.push(call);
+      return { result: { content: [{ type: "text", text: "Denied" }] }, isError: true };
+    },
+  });
+  assert.deepEqual(available.map(tool => tool.name), ["read", "grep", "read_review_git"]);
+  const result = await available.find(tool => tool.name === "grep").execute("id", args, signal);
+  assert.equal(result.isError, true);
+  const git = available.find(tool => tool.name === "read_review_git");
+  await assert.rejects(git.execute("id", { action: "search", path: "index.ts" }), /Use grep/);
+  assert.deepEqual(calls, [["grep", args, { signal }]]);
+});
+
+for (const engine of ["rg", "grep"]) test(`review search via bash with ${engine}`, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "review-grep-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = join(cwd, "bin");
+  mkdirSync(bin);
+  for (const name of ["awk", "git", "grep", ...(engine === "rg" ? ["rg"] : [])]) {
+    const tool = spawnSync("bash", ["-c", "command -v " + name], { encoding: "utf8" });
+    if (tool.status && name === "rg") return t.skip("ripgrep unavailable");
+    symlinkSync(tool.stdout.trim(), join(bin, name));
+  }
+  execFileSync("git", ["init", "-q"], { cwd });
+  writeFileSync(join(cwd, ".gitignore"), "node_modules/\n");
+  writeFileSync(join(cwd, "index.ts"), "ui_prompt_start\n");
+  const dir = "node_modules/sdk's types";
+  const file = dir + "/types.d.ts";
+  mkdirSync(join(cwd, dir), { recursive: true });
+  writeFileSync(join(cwd, file), "isIdle\n-It's $(echo literal)\n");
+  const tools = reviewerReadTools({
+    tools: [{ name: "bash" }],
+    async executeTool(name, { command }) {
+      assert.equal(name, "bash");
+      const run = spawnSync("/bin/bash", ["-c", command], { cwd, env: { PATH: bin }, encoding: "utf8" });
+      return { result: { content: [{ type: "text", text: run.stdout + run.stderr }] }, isError: run.status !== 0 };
+    },
+  });
+  const grep = tools.find(tool => tool.name === "grep");
+  const search = async args => {
+    const result = await grep.execute("id", args);
+    assert.equal(result.isError, false, result.content[0].text);
+    return result.content[0].text;
+  };
+  const pattern = "ui_prompt_start|isIdle";
+  const root = await search({ pattern });
+  assert.match(root, /index.ts:1:ui_prompt_start/);
+  assert.doesNotMatch(root, /isIdle/);
+  for (const path of [dir, file]) assert.match(await search({ path, pattern }), /types.d.ts:1:isIdle/);
+  assert.match(await search({ path: file, pattern: "-it's $(echo literal)", literal: true, ignoreCase: true }), /:2:-It's/);
+  assert.match(await search({ pattern, literal: true }), /No matches found/);
+  assert.equal((await grep.execute("id", { pattern: "[", path: file })).isError, true);
+  assert.equal((await grep.execute("id", { pattern, path: "does-not-exist" })).isError, true);
+  writeFileSync(join(cwd, "large"), ("needle" + "x".repeat(1000) + "\n").repeat(110));
+  const output = await search({ pattern: "needle" });
+  assert.equal(output.match(/needle/g).length, 100);
+  assert.match(output, /truncated/);
+  assert.match(output, /100 match limit/);
+});
 
 for (const [stopReason, status, expected] of [
   ["error", "Failed", "API Error: provider rejected"],

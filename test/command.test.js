@@ -148,10 +148,11 @@ test("Pi exposes review work before returning the report", async t => {
         name = read;
         args = read === "bash" ? { command: "git diff HEAD -- review.txt" } : { path: "review.txt" };
       } else if ((model === "fork" || (model === "max" && !available.includes("subagent"))) &&
-        available.includes("read_review_git") && used.filter(tool => tool === "read_review_git").length < 4) {
-        name = "read_review_git";
-        args = [{ action: "search", pattern: "sentinel" }, { action: "log", path: "history.txt" },
-          { action: "show", path: "history.txt", revision: "HEAD" }, { action: "blame", path: "history.txt" }][used.filter(tool => tool === name).length];
+        available.includes("read_review_git") && used.filter(tool => tool === "read_review_git").length < 3) {
+        name = used.includes("grep") ? "read_review_git" : "grep";
+        args = name === "grep" ? { pattern: "sentinel|missing", path: "history.txt" }
+          : [{ action: "log", path: "history.txt" }, { action: "show", path: "history.txt", revision: "HEAD" },
+            { action: "blame", path: "history.txt" }][used.filter(tool => tool === name).length];
       } else if (available.includes("report_findings") && (!used.includes("report_findings") ||
         (model === "typed-fixes" && used.filter(tool => tool === "report_findings").length === 1 &&
           messages.some(m => JSON.stringify(m.content).includes("After applying fixes, call report_findings again"))))) {
