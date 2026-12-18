@@ -75,8 +75,10 @@ async function textReview(ctx, scope, { effort, stated, runSignal, progress, usa
   // The lead controls delegation in both modes. Backgrounding only changes
   // how Pi runs the review and delivers its progress and report.
   const delegationErrors = [];
+  const stopped = [];
   const review = forkReviewer(ctx, scope, effort, runSignal, progress, {
     subagents, usage, retry,
+    onReviewerStopped: description => stopped.push(description),
     onDelegationError: message => delegationErrors.push(message),
   });
   const gather = scope.patch === undefined
@@ -92,10 +94,11 @@ async function textReview(ctx, scope, { effort, stated, runSignal, progress, usa
   const findings = report.findings ?? (["(none)", "No findings."].includes(answer) ? [] : undefined);
   const launchNotice = delegationErrors.length ? "Pi reported " + delegationErrors.length +
     (delegationErrors.length === 1 ? " failed reviewer attempt. " : " failed reviewer attempts. ") + delegationErrors[0] : undefined;
-  const text = [...notices, launchNotice, ctx.printRawReport ? answer : report.text]
+  const text = [...notices, launchNotice, ...stopped.map(name => name + " stopped by user."),
+    ctx.printRawReport ? answer : report.text]
     .filter(Boolean).join("\n\n");
   return { content: [{ type: "text", text }], usage: usage.total,
-    details: { effort, limit: stated, findings, answer, ...(delegationErrors.length ? { delegationErrors } : {}),
+    details: { effort, limit: stated, findings, answer, ...(stopped.length ? { stopped } : {}), ...(delegationErrors.length ? { delegationErrors } : {}),
       ...(ctx.printRawReport !== undefined ? { foreground: true } : {}) } };
 }
 
@@ -301,7 +304,7 @@ export default function register(pi) {
     if (options.comment) options.posting = commentInstruction(host, options.target);
     if (!typed && tools.includes("pi_review_changes")) {
       if (reviews.running) {
-        ctx.ui.notify("A code review is already running. Press alt+a to inspect or stop it.", "info");
+        ctx.ui.notify("A code review is already running. Use /review-agents to view it.", "info");
         return { action: "handled" };
       }
       const label = "`" + event.text.trim() + "`";
@@ -455,7 +458,7 @@ export default function register(pi) {
               (scope.patch?.trim() !== "" || scope.attachments.length)) {
             runSignal.throwIfAborted();
             reviews.queue(ctx, effort, run);
-            const text = [...notices, "Running in the background as @code-review · alt+a to inspect"].join("\n\n");
+            const text = [...notices, "Running in the background as @code-review"].join("\n\n");
             return { content: [{ type: "text", text }], details: { foreground: true } };
           }
           try {

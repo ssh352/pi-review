@@ -550,14 +550,15 @@ esac
       assert.match(frame, pattern);
     }
     await waitForRead();
-    await screen(/1 agent .*alt\+a/);
+    const notification = await screen(/1 agent .*1 tool/);
+    assert.match(notification, /Running in the background as @code-review *$/m);
     await tmux("send-keys", "M-a");
     const progress = await screen(/Reviewing changes · Read review\.txt · 1 tool use · \d+s · \d+ tokens/);
     assert.doesNotMatch(progress, /Model turn|characters received/);
     await tmux("send-keys", "Enter");
     await screen(/esc back/);
     pauseAfterRead.resume.resolve();
-    await screen(/^(?![\s\S]*Review agents ·)[\s\S]*The check is disabled\./);
+    await screen(/^(?![\s\S]*Local agents ·)[\s\S]*The check is disabled\./);
     const preferences = join(agentDir, "extensions", "ssh352-pi-review", "config.json");
     assert.deepEqual(JSON.parse(await readFile(preferences, "utf8")), { effort: "high", limit: 5 });
 
@@ -580,18 +581,34 @@ esac
     assert.ok(!child.available.includes("subagent"));
     assert.match(JSON.stringify(child.messages), /Read review.txt and check the default/);
     await tmux("send-keys", "Left");
-    const agents = await screen(/Review agents · max · 2 running/);
+    const agents = await screen(/Local agents · 2 active agents/);
     assert.match(agents, /Reviewing changes/);
     assert.match(agents, /Check defaults/);
+    assert.match(agents, /enter view.*f foreground.*x stop.*ctrl\+x ctrl\+k stop all agents/);
+    assert.doesNotMatch(agents, /◯ code-review|alt\+a to inspect|enter details|x stop review/);
     await tmux("resize-window", "-x", "84", "-y", "11");
-    await tmux("send-keys", "Down", "Enter");
+    await tmux("send-keys", "f", "Lead draft");
+    await screen(/❯ Lead draft/);
+    await tmux("send-keys", "C-b", "Down", "f");
+    await screen(/Viewing agent · Check defaults/);
+    const childView = await screen(/enter send/);
+    assert.doesNotMatch(childView, /Lead draft/);
+    await tmux("send-keys", "fix ths", "Left", "i", "Enter");
+    await screen(/1 queued/);
+    await tmux("send-keys", "C-b", "Up", "f");
+    await screen(/❯ Lead draft/);
+    await tmux("send-keys", "Enter");
+    await screen(/1 queued/);
+    await tmux("send-keys", "C-b", "Down");
+    await screen(/esc close/);
+    await tmux("send-keys", "Enter");
     const detail = await screen(/esc back/);
     assert.match(detail, /Check defaults/);
     assert.match(detail, /read review.txt failed/);
     await tmux("send-keys", "Escape");
     await screen(/esc close/);
     await tmux("send-keys", "Escape");
-    await screen(/^(?![\s\S]*esc close)[\s\S]*2 agents .*alt\+a/);
+    await screen(/^(?![\s\S]*esc close)[\s\S]*2 agents .*2 tools/);
     await tmux("resize-window", "-x", "125", "-y", "45");
     await tmux("send-keys", "Continue normally.", "Enter");
     const chat = await screen(/Review complete\./);
@@ -604,17 +621,49 @@ esac
     assert.match(body, /Reusing max review effort\.[\s\S]*Reusing --max-findings 5\.[\s\S]*The check is disabled\./);
     assert.doesNotMatch(body, /Running in the background/);
     assert.ok(requests.slice(startingAt).some(r => JSON.stringify(r.messages).includes("Blocked background read")));
+    const leadMessages = requests.slice(startingAt).filter(r =>
+      r.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Lead draft")));
+    assert.ok(leadMessages.length > 0 && leadMessages.every(r => r.available.includes("subagent")));
+    const steered = requests.slice(startingAt).filter(r =>
+      r.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("fix this")));
+    assert.ok(steered.length > 0, "the selected child received the edited message");
+    assert.ok(steered.every(r => !r.available.includes("subagent") && !r.available.includes("pi_review_changes") &&
+      JSON.stringify(r.messages).includes("Read review.txt and check the default")));
     await tmux("send-keys", "M-a");
     const finished = await screen(/No active review agents\./);
-    assert.doesNotMatch(finished, /Review agents ·/);
+    assert.doesNotMatch(finished, /Local agents ·/);
+    holdAfterRead();
+    await tmux("send-keys", "/review high", "Enter");
+    await waitForRead();
+    await screen(/1 agent .*1 tool/);
+    await tmux("send-keys", "Left");
+    await screen(/1 active agent/);
+    await tmux("send-keys", "x");
+    await screen(/^(?![\s\S]*Local agents ·)[\s\S]*Review stopped\./);
+    pauseAfterRead.resume.resolve();
+
     holdAfterRead();
     await tmux("send-keys", "/review max", "Enter");
     await waitForRead();
     await screen(/2 agents .*2 tools/);
     await tmux("send-keys", "M-a");
-    await screen(/x stop review/);
-    await tmux("send-keys", "x");
-    await screen(/^(?![\s\S]*Review agents ·)[\s\S]*Review stopped\./);
+    await screen(/x stop/);
+    await tmux("send-keys", "Down", "x");
+    // Stopping the child must leave the lead alive to deliver its report.
+    const stopped = await screen(/Check defaults stopped by user/);
+    assert.doesNotMatch(stopped.split("Code review · max · ").at(-1), /failed reviewer attempt/);
+    pauseAfterRead.resume.resolve();
+
+    holdAfterRead();
+    await tmux("new-window", "-n", "stop-all", "pi", ...baseArgs, "-e", guard, "--model", "max", "/review max");
+    await waitForRead();
+    await screen(/2 agents .*2 tools/);
+    await tmux("send-keys", "/review-agents", "Enter");
+    await screen(/x stop/);
+    await tmux("send-keys", "C-x", "C-k");
+    await screen(/again to stop agents/);
+    await tmux("send-keys", "C-x", "C-k");
+    await screen(/^(?![\s\S]*Local agents ·)[\s\S]*Review stopped\./);
     pauseAfterRead.resume.resolve();
   });
   await t.test("simplify undo resumes the checkpoint and preserves later and staged changes", async () => {

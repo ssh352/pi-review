@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { forkReviewer, reviewerProgress, reviewerReadTools } from "../src/worker.js";
+import { forkReviewer, makeReviewer, reviewerProgress, reviewerReadTools } from "../src/worker.js";
 import { runWorkflow } from "../src/workflow.js";
 
 test("reviewers respect native grep permissions and never retry a denied search through bash", async () => {
@@ -193,4 +193,67 @@ test("failed and cancelled children release their slots", async () => {
   const parent = new AbortController();
   await assert.rejects(review(session, 1, () => parent.abort(), parent.signal), { name: "AbortError" });
   assert.deepEqual((await review(session, 20)).errors, []);
+});
+
+test("a queued correction replaces the token-limit continuation", async () => {
+  let row;
+  const prompts = [];
+  const ctx = {
+    tools: [], sessionManager: SessionManager.inMemory(),
+    model: { provider: "fixture", api: "fixture", id: "review" },
+    modelRegistry: {
+      async streamSimple(_model, request) {
+        prompts.push(request.messages.at(-1).content[0].text);
+        if (prompts.length === 1) row.send("Check the fallback");
+        const stream = createAssistantMessageEventStream();
+        const stopReason = prompts.length === 1 ? "length" : "stop";
+        const text = ["partial", "corrected report", "stale continuation"][prompts.length - 1];
+        stream.push({ type: "done", reason: stopReason, message: {
+          role: "assistant", stopReason, content: [{ type: "text", text }],
+        } });
+        stream.end();
+        return stream;
+      },
+    },
+  };
+  const progress = reviewerProgress(undefined, rows => { row = rows[0]; });
+  const ask = forkReviewer(ctx, { patch: "+change" }, "high", new AbortController().signal, progress, {});
+  assert.equal(await ask("Review", "Inspect the patch."), "corrected report");
+  assert.deepEqual(prompts.slice(1), ["Check the fallback"]);
+  assert.equal(row.queued, 0);
+});
+
+test("stopping during a tool leaves queued input undelivered", async () => {
+  const controller = new AbortController();
+  let row, calls = 0;
+  const ctx = {
+    tools: [], model: { provider: "fixture", api: "fixture", id: "review" },
+    modelRegistry: {
+      async streamSimple(_model, _request, options) {
+        calls++;
+        options.signal.throwIfAborted();
+        const stream = createAssistantMessageEventStream();
+        const content = [{ type: "toolCall", id: "one", name: "inspect", arguments: {} }];
+        stream.push({ type: "done", reason: "toolUse", message: { role: "assistant", content, stopReason: "toolUse" } });
+        stream.end();
+        return stream;
+      },
+    },
+  };
+  const progress = reviewerProgress(undefined, rows => { row = rows[0]; });
+  const ask = makeReviewer(ctx, { patch: "+change" }, "high", controller.signal, progress, {
+    plainText: true,
+    additionalTools: [{
+      name: "inspect", description: "Inspect", parameters: { type: "object", properties: {} },
+      async execute() {
+        row.send("correction");
+        controller.abort();
+        return { content: [{ type: "text", text: "done" }] };
+      },
+    }],
+  });
+  await assert.rejects(ask("Review", "Inspect the patch."), { name: "AbortError" });
+  assert.equal(calls, 1);
+  assert.equal(row.queued, 1);
+  assert.ok(!row.transcript.includes("You: correction"));
 });

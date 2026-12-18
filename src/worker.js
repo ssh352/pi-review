@@ -48,8 +48,11 @@ function toolActivity(name, args = {}) {
     .filter(Boolean).join(" ");
 }
 
-function observeReviewer(agent, stage, progress, usage, transcript) {
+function observeReviewer(agent, stage, progress, usage, transcript, queued) {
   return agent.subscribe(event => {
+    if (event.type === "message_start" && queued.delete(event.message)) {
+      progress(stage, undefined, { queued: queued.size, text: "You: " + event.message.content[0].text });
+    }
     if (event.type === "message_end" && transcript) {
       try {
         transcript.appendMessage(event.message);
@@ -64,7 +67,8 @@ function observeReviewer(agent, stage, progress, usage, transcript) {
       progress(stage, event.toolName + (event.isError ? " failed" : " completed"), { failed: event.isError, finished: event.toolCallId ?? event.toolName });
     } else if (event.type === "message_end" && event.message.role === "assistant") {
       usage?.add(event.message.usage);
-      progress(stage, undefined, { tokens: event.message.usage?.totalTokens });
+      const text = event.message.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+      progress(stage, undefined, { tokens: event.message.usage?.totalTokens, text });
     }
   });
 }
@@ -336,7 +340,7 @@ export function reviewerReadTools(ctx) {
 }
 
 export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, {
-  plainText = false, lead = false, additionalTools = [], usage, transcriptDir, retry,
+  plainText = false, lead = false, stop, additionalTools = [], usage, transcriptDir, retry,
 } = {}) {
   const userAgentDir = resolve(getAgentDir());
   const readTools = reviewerReadTools(ctx);
@@ -355,6 +359,7 @@ export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, 
       capture.calls.push(args.findings);
       capture.value = { ...args, findings: capture.calls.flat() };
     }));
+    const queued = new Set();
     let continuations = 0;
     const agent = new Agent({
       initialState: { systemPrompt, model: ctx.model, thinkingLevel, tools },
@@ -363,11 +368,19 @@ export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, 
         progress(stage, "Retry " + attempt + "/" + retry.maxRetries + " in " + Math.ceil(ms / 1000) + "s", { tokens: failed.usage?.totalTokens });
       }),
       finishTurn({ message }) {
+        // End before Pi drains steering after a cancelled tool call.
+        if (signal.aborted) return { action: "end" };
         if (message.stopReason !== "length") {
           continuations = 0;
           return;
         }
-        if (signal.aborted || continuations >= 3) return { action: "end" };
+        // Pi consumes one steering message per turn. A user correction already
+        // starts another turn, so never queue a resume behind it.
+        if (queued.size) {
+          continuations = 0;
+          return;
+        }
+        if (continuations >= 3) return { action: "end" };
         continuations++;
         agent.steer({ role: "user", content: [{ type: "text", text:
           "Output token limit hit. Resume directly — no apology, no recap of what you were doing. " +
@@ -388,9 +401,19 @@ export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, 
         progress(stage, "Could not open the reviewer transcript.");
       }
     }
-    const unsubscribe = observeReviewer(agent, stage, progress, usage, transcript);
+    const unsubscribe = observeReviewer(agent, stage, progress, usage, transcript, queued);
     signal.addEventListener("abort", abort, { once: true });
     try {
+      if (plainText) progress(stage, undefined, {
+        send(text) {
+          if (signal.aborted || !agent.state.isStreaming) return false;
+          const message = { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+          agent.steer(message);
+          queued.add(message);
+          progress(stage, undefined, { queued: queued.size });
+          return true;
+        },
+      });
       let prompt = task + "\n\nTarget: " + (scope.target || "current diff") + "\n" + context;
       let lastText = "";
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -441,7 +464,7 @@ export function makeReviewer(ctx, scope, thinkingLevel, signal, reportProgress, 
       unsubscribe();
       signal.removeEventListener("abort", abort);
     }
-  });
+  }, stop);
 }
 
 export function reviewerOptions(ctx, scope, signal) {
@@ -455,7 +478,7 @@ export function reviewerOptions(ctx, scope, signal) {
   return { transcriptDir, additionalTools: verification };
 }
 
-export function forkReviewer(ctx, scope, thinking, signal, progress, { subagents, onDelegationError, usage, retry }) {
+export function forkReviewer(ctx, scope, thinking, signal, progress, { subagents, onDelegationError, onReviewerStopped, usage, retry }) {
   const sessionId = ctx.sessionManager.getSessionId();
   const options = { ...reviewerOptions(ctx, scope, signal), plainText: true, usage, retry };
   const additionalTools = [...options.additionalTools];
@@ -466,17 +489,21 @@ export function forkReviewer(ctx, scope, thinking, signal, progress, { subagents
       "For unresolved targets, pass the resolved diff excerpts.",
     parameters: Type.Object({ description: Type.String(), task: Type.String() }),
     async execute(_id, { description, task }, childSignal) {
-      const active = childSignal ? AbortSignal.any([signal, childSignal]) : signal;
+      const child = new AbortController();
+      const active = AbortSignal.any([signal, child.signal, ...(childSignal ? [childSignal] : [])]);
       active.throwIfAborted();
       try {
         const answer = await runSubagent(sessionId, () => {
-          const ask = makeReviewer(ctx, scope, thinking, active, progress, options);
+          const ask = makeReviewer(ctx, scope, thinking, active, progress, {
+            ...options, stop: () => child.abort(new DOMException("Reviewer stopped by user", "AbortError")),
+          });
           return ask(description, task);
         });
         // Keep an empty finding list distinguishable from a missing tool result.
         return { content: [{ type: "text", text: answer || "(the reviewer returned no text)" }], details: {} };
       } catch (error) {
-        if (!active.aborted) onDelegationError(error.message ?? String(error));
+        if (child.signal.aborted && !signal.aborted) onReviewerStopped?.(description);
+        else if (!active.aborted) onDelegationError(error.message ?? String(error));
         throw error;
       }
     },

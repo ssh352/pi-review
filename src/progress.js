@@ -1,5 +1,7 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
+const transcriptEntryLimit = 2000;
+
 export function duration(ms) {
   const seconds = Math.floor(ms / 1000);
   return (seconds >= 60 ? Math.floor(seconds / 60) + "m " : "") + seconds % 60 + "s";
@@ -71,12 +73,30 @@ export function reviewerProgress(onUpdate, onFrame) {
     const row = rows.get(key) ?? { start: Date.now() };
     rows.set(key, row);
     row.stage = clean(stage);
+    if (onFrame && event.send) row.send = event.send;
+    if (onFrame && event.queued != null) row.queued = event.queued;
+    if (onFrame && event.stop) row.stop = event.stop;
+    if (onFrame && (event.text || event.tool || event.finished)) {
+      const start = row.pending?.get(event.finished);
+      const outcome = start && start + (event.failed ? " failed" : " completed");
+      const line = clean(event.text || outcome || activity || "");
+      if (line) {
+        (row.transcript ??= []).push(line.slice(0, transcriptEntryLimit));
+        if (row.transcript.length > 50) row.transcript.shift();
+      }
+    }
     if (event.tool) row.tools = (row.tools ?? 0) + 1;
     if (event.tokens) row.tokens = (row.tokens ?? 0) + event.tokens;
     if (event.status) {
+      delete row.stop;
+      delete row.send;
       row.status = event.status;
       row.end = Date.now();
-      if (onFrame && event.result != null) row.result = resultText(event.result).slice(0, 4000);
+      if (onFrame && event.result != null) {
+        row.result = resultText(event.result).slice(0, 4000);
+        // The foreground view appends the longer result after the transcript.
+        if (row.transcript?.at(-1) === row.result.slice(0, transcriptEntryLimit)) row.transcript.pop();
+      }
     }
     if (event.finished) {
       const last = row.pending?.get(event.finished);
@@ -93,7 +113,8 @@ export function reviewerProgress(onUpdate, onFrame) {
         (row.history ??= []).push(line.slice(0, 512));
         if (row.history.length > 50) row.history.shift();
       }
-      if (!event.finished) row.activity = line.length > 32 ? line.slice(0, 10) + "…" + line.slice(-21) : line;
+      // The terminal view already fits activity to the actual column budget.
+      if (!event.finished) row.activity = onFrame ? line.slice(0, 512) : line.length > 32 ? line.slice(0, 10) + "…" + line.slice(-21) : line;
       if (event.tool) (row.pending ??= new Map()).set(event.tool, row.activity);
       const entry = row.stage + " · " + line;
       if (history.at(-1) !== entry) history.push(entry);
@@ -110,11 +131,11 @@ export function reviewerProgress(onUpdate, onFrame) {
 }
 
 // Each invocation owns one row, even when two agents have the same assignment.
-export async function trackReviewer(progress, stage, run) {
+export async function trackReviewer(progress, stage, run, stop) {
   const id = Symbol(stage);
   const update = (name, activity, event) => progress(name, activity, { ...event, id });
   try {
-    update(stage);
+    update(stage, undefined, { stop });
     // A lead can return a diagnostic to the caller even when its review failed.
     let status = "Done";
     const answer = await run(update, () => { status = "Failed"; });

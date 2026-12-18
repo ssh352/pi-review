@@ -88,8 +88,36 @@ test("the inspector keeps a bounded history and a readable result for each agent
   });
   await trackReviewer(progress, "Verify: file.js:1", async () => ({ verdict: "confirmed", reason: "Uses subtraction" }));
   assert.equal(rows[0].history.length, 50);
+  assert.equal(rows[0].transcript.length, 50);
   assert.equal(rows[0].result, "file.js:1 Wrong operator");
   assert.equal(rows[1].result, "confirmed Uses subtraction");
+});
+
+test("the task list fits a long search once and preserves the full activity for foreground viewing", async () => {
+  let rows;
+  const progress = reviewerProgress(undefined, frame => { rows = frame; });
+  const search = "Search pi-review node_modules/@ssh352/pi-review/src/worker.js";
+  await trackReviewer(progress, "Review", async update => {
+    update("Review", search, { tool: "grep" });
+    const line = rowText(rows[0], Date.now(), 79);
+    assert.ok(visibleWidth(line) <= 79);
+    assert.equal(line.split("…").length, 2);
+    assert.equal(rows[0].transcript[0], search);
+  });
+});
+
+test("the foreground view shows a completed reviewer's final message once, including long answers", async () => {
+  let rows;
+  const progress = reviewerProgress(undefined, frame => { rows = frame; });
+  for (const answer of ["No problems found.", "a".repeat(2500)]) {
+    await trackReviewer(progress, "Child", async update => {
+      update("Child", "read review.txt", { tool: "read" });
+      update("Child", undefined, { text: answer });
+      return answer;
+    });
+    assert.deepEqual(rows.at(-1).transcript, ["read review.txt"]);
+    assert.equal(rows.at(-1).result, answer);
+  }
 });
 
 test("Alt+A shows child outcomes during a review and closes when the lead returns a diagnostic", async () => {
@@ -136,6 +164,7 @@ test("Alt+A shows child outcomes during a review and closes when the lead return
   await ready.promise;
   assert.equal(reviews.running, true);
   assert.ok(widget);
+  assert.equal(hooks.has("tasks"), false);
   const inspecting = hooks.get("alt+a")(ctx);
   const list = view.render(100).join("\n");
   assert.match(list, /<error>[✘×]<\/error> Check · Failed/);
@@ -183,4 +212,129 @@ test("an aborted launch and a session switch cannot deliver a stale report", asy
   finish({ content: [{ type: "text", text: "Old result" }] });
   await Promise.resolve();
   assert.deepEqual(reports, []);
+});
+
+test("foreground transcript keeps parallel tool outcomes after activity changes", async () => {
+  let row;
+  const progress = reviewerProgress(undefined, rows => { row = rows[0]; });
+  await trackReviewer(progress, "Check", async update => {
+    update("Check", "read a.js", { tool: "a" });
+    update("Check", "read b.js", { tool: "b" });
+    update("Check", "read failed", { finished: "b", failed: true });
+    update("Check", "read completed", { finished: "a" });
+    update("Check", undefined, { text: " \n " });
+    update("Check", "Thinking");
+    return "Done";
+  });
+  assert.deepEqual(row.transcript, ["read a.js", "read b.js", "read b.js failed", "read a.js completed"]);
+});
+
+function openInspector(work) {
+  const hooks = new Map();
+  const delivered = Promise.withResolvers();
+  const reviews = registerReviewUI({
+    on: (name, handler) => hooks.set(name, handler),
+    registerShortcut: (key, { handler }) => hooks.set(key, handler),
+    registerCommand() {}, registerMessageRenderer() {}, sendMessage: delivered.resolve,
+  });
+  let view;
+  const closed = Promise.withResolvers();
+  const ctx = { mode: "tui", ui: {
+    setWidget() {},
+    custom(create) {
+      view = create({ terminal: { rows: 11 }, requestRender() {} },
+        { bold: s => s, fg: (_, s) => s }, {}, closed.resolve);
+      return closed.promise;
+    },
+  } };
+  reviews.queue(ctx, "max", work);
+  hooks.get("agent_settled")({});
+  const inspecting = hooks.get("alt+a")(ctx);
+  return { view, inspecting, delivered };
+}
+
+test("narrow inspector keeps exit keys, restores editing after chord timeout and reports undelivered input", async t => {
+  let sent, signal;
+  const finish = Promise.withResolvers();
+  const { view, inspecting, delivered } = openInspector(async (active, progress) => {
+    signal = active;
+    progress("Review", undefined, { id: 1, send(text) {
+      sent = text;
+      progress("Review", undefined, { id: 1, queued: 1 });
+      return true;
+    } });
+    progress("Child", undefined, { id: 2 });
+    await finish.promise;
+    progress("Child", undefined, { id: 2, status: "Done" });
+    progress("Review", undefined, { id: 1, status: "Failed" });
+    throw Error("provider rejected");
+  });
+  for (const width of [20, 42, 72, 80, 84]) {
+    assert.match(view.render(width).at(-1), /esc close/);
+    assert.ok(view.render(width).every(line => visibleWidth(line) <= width));
+  }
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  view.handleInput("\x18");
+  view.handleInput("x");
+  assert.equal(signal.aborted, false, "an invalid chord must not stop the lead");
+  view.handleInput("f");
+  view.handleInput("\x18");
+  view.handleInput("\x02");
+  assert.match(view.render(72).at(-1), /esc close/);
+  view.handleInput("f");
+  assert.match(view.render(72).at(-1), /esc back/);
+  view.handleInput("\x1b[200~check a.js\r\nthen b.js\x1b[201~");
+  view.handleInput("\x01");
+  view.handleInput("\x18");
+  t.mock.timers.tick(2999);
+  assert.doesNotMatch(view.render(100).at(-1), /cancelled/);
+  t.mock.timers.tick(1);
+  assert.match(view.render(100).at(-1), /ctrl\+x cancelled .*no next key within 3s/);
+  view.handleInput("\x0b");
+  assert.doesNotMatch(view.render(100).at(-1), /again/);
+  assert.match(view.render(100).at(-2), /reviewer…/);
+  view.handleInput("\x19"); // Ctrl+Y restores the text cut by Ctrl+K.
+  t.mock.timers.tick(3000);
+  assert.match(view.render(100).at(-1), /esc back/);
+  view.handleInput("\x18");
+  t.mock.timers.tick(1600);
+  view.handleInput("\x0b");
+  assert.match(view.render(100).at(-1), /again/);
+  for (const width of [20, 30, 34]) assert.match(view.render(width).at(-1), /repeat to stop all/i);
+  view.handleInput("\r");
+  assert.equal(sent, "check a.js then b.js");
+  finish.resolve();
+  const report = await delivered.promise;
+  await inspecting;
+  assert.match(report.content, /provider rejected[\s\S]*Review: 1 message was not delivered/);
+});
+
+test("stop-all accepts confirmation at 3000 ms and renews it at 3001 ms", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  let signal;
+  const { view, inspecting, delivered } = openInspector(async (active, progress) => {
+    signal = active;
+    progress("Review", undefined, { id: 1 });
+    progress("Child", undefined, { id: 2 });
+    await new Promise(resolve => active.addEventListener("abort", resolve, { once: true }));
+    progress("Child", undefined, { id: 2, status: "Stopped" });
+    progress("Review", undefined, { id: 1, status: "Stopped" });
+    return { content: [{ text: "" }] };
+  });
+  function chord() {
+    view.handleInput("\x18");
+    view.handleInput("\x0b");
+  }
+  chord();
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(3001);
+  assert.doesNotMatch(view.render(100).at(-1), /again/);
+  chord();
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(3000);
+  assert.match(view.render(100).at(-1), /again/);
+  chord();
+  assert.equal(signal.aborted, true);
+  await inspecting;
+  assert.equal((await delivered.promise).content, "Review stopped.");
 });
