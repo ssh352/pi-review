@@ -1,0 +1,42 @@
+name: Publish to npm
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency: npm-release
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+      - run: sudo apt-get update && sudo apt-get install -y tmux ripgrep
+      - run: |
+          npm install --no-save --no-package-lock \
+            @earendil-works/pi-agent-core@1.6.0 @earendil-works/pi-ai@1.6.0 \
+            @earendil-works/pi-coding-agent@1.6.0 @earendil-works/pi-tui@1.6.0 typebox@1.4.7
+      - run: npm test
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+      - run: npm publish --access public --ignore-scripts --registry=https://registry.npmjs.org/
