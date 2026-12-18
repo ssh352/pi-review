@@ -1,5 +1,7 @@
 name: Publish to npm
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      published: ${{ steps.registry.outputs.published }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,9 +28,25 @@ jobs:
             @earendil-works/pi-agent-core@1.6.0 @earendil-works/pi-ai@1.6.0 \
             @earendil-works/pi-coding-agent@1.6.0 @earendil-works/pi-tui@1.6.0 typebox@1.4.7
       - run: npm test
+      - name: Check whether this version is already published
+        id: registry
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --retry 3 https://registry.npmjs.org/@ssh352%2fpi-review |
+            node -e '
+              const { name, version } = require("./package.json");
+              const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+              if (name !== "@ssh352/pi-review" || pkg.name !== name || !pkg.versions) {
+                throw new Error("Unexpected npm package metadata");
+              }
+              const published = Object.hasOwn(pkg.versions, version);
+              console.log(name + "@" + version + (published ? " already published, skipping" : " ready to publish"));
+              require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "published=" + published + "\n");
+            '
 
   publish:
     needs: test
+    if: needs.test.outputs.published == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
