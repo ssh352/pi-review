@@ -307,8 +307,8 @@ export function reviewerStream(ctx, model, request, options, policy, onRetry, re
   };
 }
 
-// Claude Code agents can inherit broader permissions. Keep Pi's reviewer tools
-// read-only even when the lead can apply fixes or post comments.
+// Pi runs Bash without a prompt by default. Even tests can write files outside
+// /rewind's coverage, so expose only scoped read tools to reviewers.
 export function reviewerReadTools(ctx) {
   const readTools = sessionTools(ctx, ["read", "grep", "find", "ls"]);
   if (!ctx.tools.some(tool => tool.name === "bash")) return readTools;
@@ -481,6 +481,7 @@ export function reviewerOptions(ctx, scope, signal) {
 export function forkReviewer(ctx, scope, thinking, signal, progress, { subagents, onDelegationError, onReviewerStopped, usage, retry }) {
   const sessionId = ctx.sessionManager.getSessionId();
   const options = { ...reviewerOptions(ctx, scope, signal), plainText: true, usage, retry };
+  // Children reuse options. Only the lead's copy gets tools for --fix or --comment.
   const additionalTools = [...options.additionalTools];
   if (subagents) additionalTools.push({
     name: "subagent", label: "Review subagent",

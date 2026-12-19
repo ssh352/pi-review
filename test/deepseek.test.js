@@ -409,9 +409,11 @@ test("DeepSeek review selection on the Pi Responses transport", async t => {
     }
   });
   await t.test("direct pi_review_changes returns the sweep finding after ten empty finders", async () => {
-    const { requests, events } = await review("max", "read,pi_review_changes", subagent, "Run the direct sweep fixture");
-    assert.equal(requests.filter(r => !r.used.length && isFinderMessage(r.user)).length, 10);
-    assert.ok(requests.some(r => r.user.includes("Previous candidates:\n[]")));
+    const { requests, events } = await review("max", "read,bash,pi_review_changes", subagent, "Run the direct sweep fixture");
+    const workers = requests.filter(r => !r.tools.includes("pi_review_changes"));
+    assert.equal(workers.filter(r => !r.used.length && isFinderMessage(r.user)).length, 10);
+    assert.ok(workers.some(r => r.user.includes("Previous candidates:\n[]")));
+    assert.ok(workers.every(r => !r.tools.includes("bash")));
     const result = events.find(e => e.type === "tool_execution_end" && e.toolName === "pi_review_changes").result;
     assert.deepEqual(result.details.findings, [{ ...finding, category: "correctness" }]);
     assert.deepEqual(JSON.parse(result.content[0].text), result.details);

@@ -421,8 +421,9 @@ esac
       assert.equal(await readFile(join(dir, "review.txt"), "utf8"), "checked=true\n");
       const runs = requests.slice(before);
       assert.ok(runs.some(req => req.available.includes("subagent") && req.used.includes("write")));
-      assert.ok(runs.some(req => !req.available.includes("subagent") && req.used.includes("read")));
-      assert.ok(runs.filter(req => !req.available.includes("subagent")).every(req => !req.available.includes("bash") && !req.available.includes("write")));
+      const children = runs.filter(req => !req.available.includes("subagent"));
+      assert.ok(children.some(req => req.used.includes("read")));
+      assert.ok(children.every(req => !req.available.some(name => ["bash", "edit", "write"].includes(name))));
       assert.ok(runs.every(req => !req.available.includes("pi_review_changes")));
     } finally {
       await writeFile(join(dir, "review.txt"), "checked=false\n");
@@ -511,6 +512,16 @@ esac
     assert.equal((await cli("fork", "text", [], "/review low history.txt")).trim(), "(none)");
     assert.equal((await cli("fork", "text", [], "/review high history.txt")).trim(), "[]");
     assert.equal(requests.length, before);
+  });
+  await t.test("delegated Git reads respect the session Bash hook without exposing Bash", async () => {
+    const guard = join(dir, "block-check.js");
+    await writeFile(guard, `export default pi => pi.on("tool_call", event =>
+      event.toolName === "bash" ? { block: true, reason: "Verification blocked by fixture" } : undefined);`);
+    const before = requests.length;
+    await cli("max", "json", ["-e", guard], "/review max");
+    const child = requests.slice(before).find(r => r.used.includes("read_review_git"));
+    assert.ok(child && !child.available.includes("bash"));
+    assert.match(JSON.stringify(child.messages.at(-1)), /Verification blocked by fixture/);
   });
   await t.test("a blocked review respects the host hook and issues zero provider requests", async () => {
     const guard = join(dir, "guard.js");
@@ -685,7 +696,7 @@ esac
     assert.equal(reviewers.length, 4);
     assert.equal(writes[0].result.details.findings.length, cleanups.length);
     assert.equal(writes[0].result.details.coverage, undefined);
-    assert.ok(reviewers.every(r => !r.available.some(name => name.startsWith("pi_simplify_") || name === "subagent")));
+    assert.ok(reviewers.every(r => !r.available.some(name => name.startsWith("pi_simplify_") || name === "subagent" || name === "bash")));
     assert.deepEqual(writes.map(event => [event.toolName, event.isError]), [
       ["pi_review_changes", false],
       ["pi_simplify_edit", false], ["pi_simplify_edit", false], ["pi_simplify_write", false],

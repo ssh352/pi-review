@@ -43,6 +43,10 @@ Effort and finding-limit choices made in Pi’s terminal UI persist across sessi
 
 Set `PI_REVIEW_REPORT_FINDINGS=1` to enable structured findings by default. You can also enable the `report_findings` tool through Pi’s `--tools` option.
 
+Built-in reviewers use read-only tools. When the session enables `bash`, only the built-in lead gets shell access for `--fix` on any target or `--comment` on a pull or merge request. External subagent profiles retain their own tool restrictions.
+
+Omitting `bash` from `--tools` also disables Git history lookups, JavaScript syntax checks, and GitHub PR file reads for built-in reviewers. Include `grep` to keep file search available without Bash.
+
 ## Review activity
 
 In Pi's terminal, a standard read-only review runs in the background. You can continue chatting with the same model. One status line shows the running agent count, current phase, tool calls, elapsed time and cumulative tokens, including cached input. The report appears in the same session and repeats any notices about reused effort or finding limits. Review usage is recorded with the report and may be absent from Pi's chat footer.
