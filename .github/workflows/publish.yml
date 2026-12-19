@@ -14,12 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      published: ${{ steps.registry.outputs.published }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: sudo apt-get update && sudo apt-get install -y tmux ripgrep
@@ -28,35 +29,63 @@ jobs:
             @earendil-works/pi-agent-core@1.6.0 @earendil-works/pi-ai@1.6.0 \
             @earendil-works/pi-coding-agent@1.6.0 @earendil-works/pi-tui@1.6.0 typebox@1.4.7
       - run: npm test
-      - name: Check whether this version is already published
-        id: registry
+      - name: Determine the next npm version
+        id: plan
+        if: github.repository == 'ssh352/pi-review'
         shell: bash
         run: |
           curl --fail --silent --show-error --retry 3 https://registry.npmjs.org/@ssh352%2fpi-review |
-            node -e '
-              const { name, version } = require("./package.json");
-              const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-              if (name !== "@ssh352/pi-review" || pkg.name !== name || !pkg.versions) {
-                throw new Error("Unexpected npm package metadata");
-              }
-              const published = Object.hasOwn(pkg.versions, version);
-              console.log(name + "@" + version + (published ? " already published, skipping" : " ready to publish"));
-              require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "published=" + published + "\n");
-            '
+            node .github/scripts/release.mjs
+
+  version:
+    needs: test
+    if: needs.test.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Commit the version and tag the tested revision
+        id: tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo "main has moved. Skipping this run."
+            exit 0
+          fi
+          current=$(node -p "require('./package.json').version")
+          if [[ "$current" != "$VERSION" ]]; then
+            npm version "$VERSION" --no-git-tag-version --ignore-scripts
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "🔧 chore: release $VERSION" -- package.json
+          fi
+          git push --atomic origin HEAD:refs/heads/main "HEAD:refs/tags/v$VERSION"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   publish:
-    needs: test
-    if: needs.test.outputs.published == 'false'
+    needs: version
+    if: needs.version.outputs.sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - run: npm publish --access public --ignore-scripts --registry=https://registry.npmjs.org/

@@ -73,3 +73,11 @@ Built-in reviews run independently of `pi-subagents` and its session-wide spawn 
 /code-review high src/payments --fix
 /simplify
 ```
+
+## Releases
+
+After tests pass on `main`, GitHub Actions checks every commit since the latest npm release. A `feat:` commit triggers a minor release. A `fix:` or `perf:` commit triggers a patch release. Minor takes precedence. Scopes and leading emoji work, including `🐛 fix(worker): …`. Other commit types alone skip publication.
+
+A breaking change marked with `!` or a `BREAKING CHANGE:` footer pauses automatic releases. To release it, commit a higher stable version in `package.json` and push to `main`.
+
+The workflow commits automatic version bumps to `main`, tags `vX.Y.Z`, and publishes the tagged commit using npm trusted publishing. Pull the version commit before your next push. If publishing fails after tagging, rerun the failed job in GitHub Actions to retry that version.
